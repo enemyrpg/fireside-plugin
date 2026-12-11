@@ -32,9 +32,6 @@ public final class StatusView
 		ERROR,
 	}
 
-	static final String INSECURE_WARNING = "The server URL uses plain http to another machine, so your API key "
-		+ "is sent unencrypted. Use https, or only use http on a network you trust.";
-
 	static final String LOOT_TRACKER_OFF_WARNING = "RuneLite's Loot Tracker plugin is off, so no loot is sent. "
 		+ "Turn it on to track loot.";
 
@@ -87,11 +84,11 @@ public final class StatusView
 		if (url == null)
 		{
 			return new StatusView(Level.ERROR, "Invalid server URL",
-				"Use the server's full base address, e.g. http://127.0.0.1:3100.", warnings);
+				"Use the server's full base address, e.g. https://dashboard.example.com.", warnings);
 		}
-		if (url.isInsecure())
+		if (url.needsHttps())
 		{
-			warnings.add(INSECURE_WARNING);
+			return new StatusView(Level.ERROR, "https required", ServerUrl.HTTPS_REQUIRED, warnings);
 		}
 		if (!VerifyClient.isValidKey(rawKey.trim()))
 		{
@@ -118,7 +115,7 @@ public final class StatusView
 		if (stop == SenderStatus.StopReason.NOT_FOUND)
 		{
 			return new StatusView(Level.ERROR, "Wrong server URL",
-				"The server answered 404 Not Found. Use the server's base URL, e.g. http://127.0.0.1:3100, "
+				"The server answered 404 Not Found. Use the server's base URL, e.g. https://dashboard.example.com, "
 					+ "without /api/v1." + RESUME, warnings);
 		}
 		if (stop == SenderStatus.StopReason.REDIRECT)

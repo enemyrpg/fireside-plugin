@@ -47,7 +47,7 @@ public class FiresidePanelLayoutTest
 				"{\"ok\":true,\"keyName\":\"My very long development client key name\",\"serverVersion\":\"0.1.0\","
 					+ "\"contractVersion\":\"1.12.0\",\"serverTime\":\"2026-11-13T18:00:00.000Z\"}");
 			List<String> warnings = new ArrayList<>();
-			warnings.add(StatusView.INSECURE_WARNING);
+			warnings.add(StatusView.LOOT_TRACKER_OFF_WARNING);
 			warnings.add("Your computer's clock is 2 min 0 s ahead of the server's. Turn on automatic time sync "
 				+ "(NTP) on both machines, or your sessions and events show at the wrong time on the dashboard.");
 			warnings.add("The server is too old (contract 1.12.0, this plugin needs 1.13.0). Update the server. "
@@ -55,7 +55,7 @@ public class FiresidePanelLayoutTest
 			StatusView connected = StatusView.forTest(StatusView.Level.WARNING, "Connected with warnings",
 				"Connected as key \"My very long development client key name\". Server 0.1.0, contract 1.12.0.",
 				warnings);
-			panel.render(connected, "http://192.168.100.200:3100/some/long/prefix", true, response,
+			panel.render(connected, "https://dashboard.example.com:3100/some/long/prefix", true, response,
 				"12 s ago", false, true);
 			panel.renderQueue(QueueView.compute(new SenderStatus(SenderStatus.State.STOPPED, 123_456, 1_234,
 				Instant.parse("2026-11-13T18:00:00Z"), 500, Instant.parse("2026-11-13T18:00:00Z"),

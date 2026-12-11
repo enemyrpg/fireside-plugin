@@ -51,7 +51,8 @@ public interface FiresideConfig extends Config
 	@ConfigItem(
 		keyName = SERVER_URL_KEY,
 		name = "Server URL",
-		description = "Base URL of your own server, e.g. http://127.0.0.1:3100 (without /api/v1)",
+		description = "Base URL of your own server, e.g. https://dashboard.example.com (without /api/v1). "
+			+ "Plain http only for a server on this computer, e.g. http://127.0.0.1:3100.",
 		position = 0,
 		section = serverSection
 	)
@@ -176,13 +177,13 @@ public interface FiresideConfig extends Config
 		name = "Upload item icons",
 		description = "Upload the icons of items in your loot and bank, and once the icons of the whole "
 			+ "collection log, all skills and all bosses, so the dashboard can show them. "
-			+ "Sent only to your own server above.",
+			+ "Sent only to your own server above. Off by default; without it the dashboard shows initials.",
 		position = 7,
 		section = dataSection
 	)
 	default boolean uploadIcons()
 	{
-		return true;
+		return false;
 	}
 
 	@Range(min = 1, max = 60)

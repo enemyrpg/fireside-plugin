@@ -8,6 +8,7 @@ import static org.junit.Assert.assertTrue;
 
 import com.google.gson.Gson;
 import com.fireside.Contract;
+import com.fireside.LoopbackServer;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.ServerSocket;
@@ -46,7 +47,7 @@ public class VerifyClientTest
 	public void setUp() throws Exception
 	{
 		server = new MockWebServer();
-		server.start();
+		LoopbackServer.start(server);
 		// Request sent at T0, response at T0 + 4 s: midpoint T0 + 2 s.
 		clock = new StepClock(T0, T0.plusSeconds(4));
 		client = new VerifyClient(new OkHttpClient(), gson, clock, Duration.ofSeconds(2), Duration.ofMillis(300));
@@ -60,7 +61,7 @@ public class VerifyClientTest
 
 	private String baseUrl()
 	{
-		return server.url("/").toString();
+		return LoopbackServer.url(server);
 	}
 
 	static String okBody(String contractVersion, Instant serverTime)
@@ -302,7 +303,7 @@ public class VerifyClientTest
 			})
 			.build();
 		VerifyClient c = new VerifyClient(noDns, gson, clock, Duration.ofSeconds(2), Duration.ofSeconds(2));
-		VerifyResult result = run(c, "http://tracker.invalid:3100", KEY);
+		VerifyResult result = run(c, "https://tracker.invalid:3100", KEY);
 		assertEquals(VerifyResult.Outcome.UNKNOWN_HOST, result.getOutcome());
 		assertTrue(result.getMessage().contains("tracker.invalid"));
 	}
@@ -345,6 +346,15 @@ public class VerifyClientTest
 	public void invalidUrlMakesNoRequest() throws Exception
 	{
 		assertEquals(VerifyResult.Outcome.INVALID_URL, run(client, "localhost:3100", KEY).getOutcome());
+		assertEquals(0, server.getRequestCount());
+	}
+
+	@Test
+	public void remoteHttpMakesNoRequest() throws Exception
+	{
+		VerifyResult result = run(client, "http://dashboard.example.com", KEY);
+		assertEquals(VerifyResult.Outcome.HTTPS_REQUIRED, result.getOutcome());
+		assertEquals("Use https for a server that is not on this computer. Nothing is sent.", result.getMessage());
 		assertEquals(0, server.getRequestCount());
 	}
 

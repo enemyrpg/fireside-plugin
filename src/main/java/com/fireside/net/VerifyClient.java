@@ -80,6 +80,12 @@ public class VerifyClient
 			callback.accept(VerifyResult.invalidUrl());
 			return null;
 		}
+		// The sender never gets here with such a URL; checked again where the key would go out.
+		if (url.needsHttps())
+		{
+			callback.accept(VerifyResult.httpsRequired());
+			return null;
+		}
 		// Checked here because OkHttp's header validation puts the value in its exception message.
 		if (!isValidKey(key))
 		{

@@ -209,11 +209,42 @@ public class StatusViewTest
 	}
 
 	@Test
-	public void insecureUrlWarns()
+	public void remoteHttpIsRefused()
 	{
 		StatusView view = view("http://192.168.1.2:3100", KEY, status(connection(NOW, 0, false, null)));
-		assertEquals(Collections.singletonList(StatusView.INSECURE_WARNING), view.getWarnings());
-		assertEquals("Connected with warnings", view.getTitle());
+		assertEquals(StatusView.Level.ERROR, view.getLevel());
+		assertEquals("https required", view.getTitle());
+		assertEquals("Use https for a server that is not on this computer. Nothing is sent.", view.getMessage());
+		assertTrue(view.getWarnings().isEmpty());
+
+		assertEquals("https required", view("http://dashboard.example.com", KEY,
+			status(ConnectionStatus.NONE)).getTitle());
+	}
+
+	@Test
+	public void remoteHttpComesBeforeSendingOffAndABadKey()
+	{
+		SenderStatus s = status(ConnectionStatus.NONE);
+		assertEquals("https required",
+			StatusView.compute("http://dashboard.example.com", KEY, false, s, NOW, UTC, false, null).getTitle());
+		assertEquals("https required", view("http://dashboard.example.com", "ost key", s).getTitle());
+	}
+
+	@Test
+	public void remoteHttpKeepsOtherWarnings()
+	{
+		StatusView view = StatusView.compute("http://dashboard.example.com", KEY, true,
+			status(ConnectionStatus.NONE), NOW, UTC, true, null);
+		assertEquals(Collections.singletonList(StatusView.LOOT_TRACKER_OFF_WARNING), view.getWarnings());
+	}
+
+	@Test
+	public void loopbackHttpAndHttpsAreFine()
+	{
+		SenderStatus s = status(connection(NOW, 0, false, null));
+		assertEquals("Connected", view("http://localhost:3100", KEY, s).getTitle());
+		assertEquals("Connected", view("http://[::1]:3100", KEY, s).getTitle());
+		assertEquals("Connected", view("https://dashboard.example.com", KEY, s).getTitle());
 	}
 
 	@Test

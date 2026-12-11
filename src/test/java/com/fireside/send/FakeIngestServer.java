@@ -5,6 +5,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.fireside.Contract;
+import com.fireside.LoopbackServer;
 import com.fireside.event.Timestamps;
 import java.io.IOException;
 import java.time.Instant;
@@ -67,19 +68,19 @@ class FakeIngestServer extends Dispatcher
 
 	FakeIngestServer start() throws IOException
 	{
-		server.start();
+		LoopbackServer.start(server);
 		return this;
 	}
 
 	FakeIngestServer start(int port) throws IOException
 	{
-		server.start(port);
+		LoopbackServer.start(server, port);
 		return this;
 	}
 
 	String url()
 	{
-		return server.url("/").toString();
+		return LoopbackServer.url(server);
 	}
 
 	@Override
