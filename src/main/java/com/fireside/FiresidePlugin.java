@@ -406,8 +406,8 @@ public class FiresidePlugin extends Plugin
 		BankTracker stoppingBank = bank;
 		if (stoppingBank != null)
 		{
-			// Held snapshots belong to the session that is still running.
-			stoppingBank.flush();
+			// The latest bank read is queued before session.end (plugin_stopped).
+			stoppingBank.queueLatest();
 		}
 		bank = null;
 		QuestTracker stoppingQuests = quests;
@@ -469,10 +469,12 @@ public class FiresidePlugin extends Plugin
 		if (!Branding.CONFIG_GROUP.equals(event.getGroup())
 			|| FiresideConfig.BANK_HASH_KEY.equals(event.getKey())
 			|| FiresideConfig.POTION_STORAGE_HASH_KEY.equals(event.getKey())
+			|| FiresideConfig.BANK_QUEUED_AT_KEY.equals(event.getKey())
+			|| FiresideConfig.POTION_STORAGE_QUEUED_AT_KEY.equals(event.getKey())
 			|| FiresideConfig.QUESTS_HASH_KEY.equals(event.getKey())
 			|| FiresideConfig.DIARIES_HASH_KEY.equals(event.getKey()))
 		{
-			// The stored snapshot hashes are bookkeeping, not settings.
+			// The stored snapshot hashes and times are bookkeeping, not settings.
 			return;
 		}
 		if (sender != null)
@@ -573,8 +575,9 @@ public class FiresidePlugin extends Plugin
 		BankTracker bankTracker = bank;
 		if (bankTracker != null)
 		{
-			// Before session.end, and before the queue is flushed to disk.
-			bankTracker.flush();
+			// Closing the window does not stop plugins (shutDown() never runs), but this event does
+			// come: the latest bank read is queued here, before session.end and the final flush.
+			bankTracker.queueLatest();
 		}
 		QuestTracker questTracker = quests;
 		if (questTracker != null)
@@ -639,11 +642,16 @@ public class FiresidePlugin extends Plugin
 			tfaRecords.reset();
 		}
 		BankTracker bankTracker = bank;
-		if (bankTracker != null && (state == GameState.HOPPING || state == GameState.LOGIN_SCREEN
+		if (bankTracker != null && state == GameState.HOPPING)
+		{
+			// Before session.end; at most once an hour per account, otherwise held for later.
+			bankTracker.onHop();
+		}
+		else if (bankTracker != null && (state == GameState.LOGIN_SCREEN
 			|| state == GameState.LOGIN_SCREEN_AUTHENTICATOR))
 		{
-			// The held snapshots go in the session that is ending, before session.end.
-			bankTracker.flush();
+			// Logout: the latest bank read is queued before session.end and the logout sync.
+			bankTracker.queueLatest();
 		}
 		QuestTracker questTracker = quests;
 		if (questTracker != null && (state == GameState.HOPPING || state == GameState.LOGIN_SCREEN
@@ -682,11 +690,6 @@ public class FiresidePlugin extends Plugin
 		if (sessions != null)
 		{
 			sessions.onTick();
-		}
-		BankTracker bankTracker = bank;
-		if (bankTracker != null)
-		{
-			bankTracker.onTick();
 		}
 		QuestTracker questTracker = quests;
 		if (questTracker != null)

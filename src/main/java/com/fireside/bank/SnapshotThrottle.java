@@ -11,8 +11,8 @@ import javax.annotation.Nullable;
 import lombok.Value;
 
 /**
- * Change detection and throttling for one kind of snapshot (bank, potion
- * storage, quests or diaries), per account.
+ * Change detection and throttling for one kind of snapshot (quests or
+ * diaries), per account. Bank and potion storage use {@link LatestSnapshot}.
  * <ul>
  * <li>A snapshot whose hash equals the last <i>queued</i> one (stored per
  * account) is never sent.</li>

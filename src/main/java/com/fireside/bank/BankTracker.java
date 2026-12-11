@@ -25,9 +25,12 @@ import net.runelite.api.gameval.ItemID;
  * <p>
  * When the bank closes, the bank, inventory, equipment and potion storage are
  * read from the item containers and varbits (never from widgets or other
- * plugins), and each kind goes through its own {@link SnapshotThrottle}: only
- * a change since the last queued snapshot of that account, at most one per
- * {@link #WINDOW}, and the last change is always queued at {@link #flush}.
+ * plugins), and the event is created then (its time is the read's). Nothing
+ * is queued at bank close: each kind keeps only its latest read in a
+ * {@link LatestSnapshot}, which is queued at logout, client close and plugin
+ * stop ({@link #queueLatest}), and on a world hop at most once per
+ * {@link #HOP_INTERVAL} per account ({@link #onHop}). Only a change since the
+ * last queued snapshot of that account is sent.
  * <p>
  * Only on standard worlds, only while "Bank" is on and a session is active,
  * and not while the server is known to be older than
@@ -39,8 +42,8 @@ import net.runelite.api.gameval.ItemID;
 @Slf4j
 public class BankTracker
 {
-	/** At most one snapshot of each kind per account in this time. */
-	public static final Duration WINDOW = Duration.ofMinutes(15);
+	/** A world hop queues at most one snapshot of each kind per account in this time. */
+	public static final Duration HOP_INTERVAL = Duration.ofHours(1);
 
 	/** Panel line while the last bank read was skipped. */
 	public static final String SKIPPED_STATUS = "Bank not sent: unexpected bank layout. The next bank close tries again.";
@@ -54,8 +57,8 @@ public class BankTracker
 	private final Clock clock;
 	private final BooleanSupplier enabled;
 	private final Consumer<String> status;
-	private final SnapshotThrottle bank;
-	private final SnapshotThrottle potions;
+	private final LatestSnapshot bank;
+	private final LatestSnapshot potions;
 
 	private boolean serverTooOld;
 	@Nullable
@@ -79,11 +82,16 @@ public class BankTracker
 		this.clock = clock;
 		this.enabled = enabled;
 		this.status = status;
-		this.bank = new SnapshotThrottle(FiresideConfig.BANK_HASH_KEY, store, WINDOW, sink);
-		this.potions = new SnapshotThrottle(FiresideConfig.POTION_STORAGE_HASH_KEY, store, WINDOW, sink);
+		this.bank = new LatestSnapshot(FiresideConfig.BANK_HASH_KEY, FiresideConfig.BANK_QUEUED_AT_KEY, store,
+			HOP_INTERVAL, sink);
+		this.potions = new LatestSnapshot(FiresideConfig.POTION_STORAGE_HASH_KEY,
+			FiresideConfig.POTION_STORAGE_QUEUED_AT_KEY, store, HOP_INTERVAL, sink);
 	}
 
-	/** After the bank closed (outside script execution). Reads everything in this one tick. */
+	/**
+	 * After the bank closed (outside script execution). Reads everything in
+	 * this one tick and holds the events of the active session; queues nothing.
+	 */
 	public synchronized void onBankClosed()
 	{
 		if (!enabled.getAsBoolean() || serverTooOld || !view.loggedIn() || !view.standardWorld())
@@ -120,20 +128,24 @@ public class BankTracker
 		potions.offer(profile, potionSnapshot.getContentHash(), () -> createInSession.apply(potionSnapshot), now);
 	}
 
-	/** Every game tick: queues held snapshots whose window is over. */
-	public synchronized void onTick()
+	/** Logout, client close or plugin stop: queues the held snapshots now, before {@code session.end}. */
+	public synchronized void queueLatest()
 	{
 		Instant now = clock.instant();
-		bank.onTick(now);
-		potions.onTick(now);
+		bank.queue(now);
+		potions.queue(now);
 	}
 
-	/** Logout, hop, client close or plugin stop: queues held snapshots now, before {@code session.end}. */
-	public synchronized void flush()
+	/**
+	 * World hop, before {@code session.end}: queues each held snapshot only if
+	 * that kind was last queued for the account at least {@link #HOP_INTERVAL}
+	 * ago (also in an earlier client run). Otherwise it stays held.
+	 */
+	public synchronized void onHop()
 	{
 		Instant now = clock.instant();
-		bank.flush(now);
-		potions.flush(now);
+		bank.onHop(now);
+		potions.onHop(now);
 	}
 
 	/** After a config change: turning "Bank" or "Send data" off forgets held snapshots. */
@@ -150,7 +162,7 @@ public class BankTracker
 	/**
 	 * The server's contract from {@code verify} (null when unknown). A server
 	 * older than {@link Contract#BANK_VERSION} rejects these events, so held
-	 * snapshots and every stored hash are forgotten, and nothing is read until
+	 * snapshots and every stored hash and time are forgotten, and nothing is read until
 	 * a newer server is reported.
 	 */
 	public synchronized void onServerContract(@Nullable SemVer version)

@@ -40,7 +40,7 @@ import net.runelite.api.gameval.ItemID;
 import org.junit.Before;
 import org.junit.Test;
 
-/** Change detection, throttling, flushing and old servers, with fakes for the game and the config. */
+/** Change detection, logout and hop queuing, the hourly hop limit and old servers, with fakes for the game and the config. */
 public class BankTrackerTest
 {
 	private static final long ACCOUNT = 1234567890123456789L;
@@ -181,7 +181,7 @@ public class BankTrackerTest
 	private final MapStore store = new MapStore();
 	private final List<Event> queued = new ArrayList<>();
 	private final List<String> statuses = new ArrayList<>();
-	private final String sessionId = ids.next();
+	private String sessionId = ids.next();
 	private boolean enabled = true;
 	private boolean inSession = true;
 	private long account = ACCOUNT;
@@ -226,151 +226,226 @@ public class BankTrackerTest
 		view.bank.add(slot(itemId, quantity));
 	}
 
-	private void tick(Duration after)
+	private void later(Duration after)
 	{
 		clock.advance(after);
-		tracker.onTick();
+	}
+
+	private String storedTime()
+	{
+		return String.valueOf(clock.instant().toEpochMilli());
 	}
 
 	@Test
-	public void firstChangeIsSentAtOnceAndUnchangedBankNever()
+	public void nothingIsQueuedOnBankClose()
 	{
 		tracker.onBankClosed();
+		later(Duration.ofMinutes(1));
+		deposit(SHARKS, 10);
+		tracker.onBankClosed();
+		later(Duration.ofMinutes(20));
+		tracker.onBankClosed();
+		assertTrue(queued.isEmpty());
+		assertNull(store.get(PROFILE, FiresideConfig.BANK_HASH_KEY));
+		assertNull(store.get(PROFILE, FiresideConfig.BANK_QUEUED_AT_KEY));
+	}
+
+	@Test
+	public void logoutQueuesTheLatestSnapshotOnly()
+	{
+		tracker.onBankClosed();
+		later(Duration.ofMinutes(2));
+		deposit(SHARKS, 10);
+		view.potions = new ArrayList<>(Collections.singletonList(new BankView.RawPotion(
+			new int[]{SUPER_COMBAT_1, SUPER_COMBAT_2, SUPER_COMBAT_3, SUPER_COMBAT_4}, 36)));
+		tracker.onBankClosed();
+		Instant read = clock.instant();
+		later(Duration.ofMinutes(5));
+		tracker.queueLatest();
+
 		assertEquals(1, banks().size());
 		assertEquals(1, potionEvents().size());
+		Event bank = banks().get(0);
+		assertEquals("the last read", 3, bankOf(bank).getItems().size());
+		assertEquals("the read's time, not the logout's", read, bank.getOccurredAt());
+		assertEquals(36, ((PotionStorageSnapshot) potionEvents().get(0).getPayload()).getPotions().get(0)
+			.getDoses());
+		assertEquals(bankOf(bank).getContentHash(), store.get(PROFILE, FiresideConfig.BANK_HASH_KEY));
+		assertEquals(storedTime(), store.get(PROFILE, FiresideConfig.BANK_QUEUED_AT_KEY));
+		assertEquals(storedTime(), store.get(PROFILE, FiresideConfig.POTION_STORAGE_QUEUED_AT_KEY));
 
-		for (int i = 0; i < 5; i++)
-		{
-			tick(Duration.ofMinutes(20));
-			tracker.onBankClosed();
-		}
-		tracker.flush();
-		assertEquals("unchanged bank is never sent again", 1, banks().size());
-		assertEquals(1, potionEvents().size());
-		assertEquals(bankOf(banks().get(0)).getContentHash(), store.get(PROFILE, FiresideConfig.BANK_HASH_KEY));
+		tracker.queueLatest();
+		assertEquals("queued once", 1, banks().size());
 	}
 
 	@Test
-	public void unchangedBankIsNotSentAfterARestartOrANewLogin()
+	public void logoutQueuesTheReadBeforeSessionEnd()
 	{
 		tracker.onBankClosed();
-		tracker.flush();
-		queued.clear();
+		Instant read = clock.instant();
+		later(Duration.ofMinutes(10));
+
+		// FiresidePlugin queues the bank before SessionTracker emits session.end into the same sink.
+		tracker.queueLatest();
+		queued.add(create(new SessionEnd(SessionEnd.Reason.LOGOUT)));
+
+		Event bank = banks().get(0);
+		Event end = queued.get(queued.size() - 1);
+		assertEquals(EventType.SESSION_END, end.getType());
+		assertTrue("bank before session.end", queued.indexOf(bank) < queued.indexOf(end));
+		assertEquals("occurredAt is the read", read, bank.getOccurredAt());
+		assertTrue("ID from the read, before session.end's", bank.getEventId().compareTo(end.getEventId()) < 0);
+		assertEquals(sessionId, bank.getSessionId());
+	}
+
+	@Test
+	public void hopQueuesAtMostOncePerHour()
+	{
+		tracker.onBankClosed();
+		tracker.onHop();
+		assertEquals(1, banks().size());
+
+		later(Duration.ofMinutes(30));
+		deposit(SHARKS, 10);
+		tracker.onBankClosed();
+		tracker.onHop();
+		assertEquals("30 minutes", 1, banks().size());
+
+		later(Duration.ofMinutes(29));
+		deposit(SHARKS, 5);
+		tracker.onBankClosed();
+		Instant read = clock.instant();
+		tracker.onHop();
+		assertEquals("59 minutes", 1, banks().size());
+
+		later(Duration.ofMinutes(1));
+		tracker.onHop();
+		assertEquals("an hour", 2, banks().size());
+		assertEquals("the latest read", 4, bankOf(banks().get(1)).getItems().size());
+		assertEquals(read, banks().get(1).getOccurredAt());
+	}
+
+	@Test
+	public void theHopLimitHoldsAcrossARestart()
+	{
+		tracker.onBankClosed();
+		tracker.onHop();
+		assertEquals(1, banks().size());
 
 		// New client run: new tracker, same RS profile config.
 		tracker = newTracker();
+		later(Duration.ofMinutes(10));
+		deposit(SHARKS, 10);
 		tracker.onBankClosed();
-		tracker.flush();
-		assertTrue(queued.isEmpty());
-
-		// Log out and in: flush, then the same bank again.
-		tracker.flush();
-		tick(Duration.ofSeconds(30));
-		tracker.onBankClosed();
-		tracker.flush();
-		assertTrue(queued.isEmpty());
-	}
-
-	@Test
-	public void changesInsideTheWindowAreHeldAndOnlyTheLastIsSentWhenItEnds()
-	{
-		tracker.onBankClosed();
+		tracker.onHop();
 		assertEquals(1, banks().size());
 
-		tick(Duration.ofMinutes(2));
+		tracker.queueLatest();
+		assertEquals("logout ignores the hour", 2, banks().size());
+	}
+
+	@Test
+	public void aLogoutCountsForTheHopLimit()
+	{
+		tracker.onBankClosed();
+		tracker.queueLatest();
+		later(Duration.ofMinutes(20));
 		deposit(SHARKS, 10);
 		tracker.onBankClosed();
-		Instant lastCapture = clock.instant().plus(Duration.ofMinutes(3));
-		tick(Duration.ofMinutes(3));
-		view.bank.set(2, slot(SHARKS, 20));
-		tracker.onBankClosed();
-		assertEquals("held inside the window", 1, banks().size());
-
-		tick(Duration.ofMinutes(9));
-		assertEquals("window not over yet (14 min)", 1, banks().size());
-		tick(Duration.ofMinutes(1));
-		assertEquals(2, banks().size());
-		Event sent = banks().get(1);
-		assertEquals("the last change", 3, bankOf(sent).getItems().size());
-		assertEquals(20, bankOf(sent).getItems().get(2).getQuantity());
-		assertEquals("the capture's time, not the send time", lastCapture, sent.getOccurredAt());
-
-		tick(Duration.ofMinutes(30));
-		tracker.flush();
+		tracker.onHop();
+		assertEquals(1, banks().size());
+		later(Duration.ofMinutes(40));
+		tracker.onHop();
 		assertEquals(2, banks().size());
 	}
 
 	@Test
-	public void aChangeAfterTheWindowIsSentAtOnce()
+	public void anUnchangedBankIsNotSent()
 	{
 		tracker.onBankClosed();
-		tick(Duration.ofMinutes(15));
-		deposit(SHARKS, 1);
-		tracker.onBankClosed();
-		assertEquals(2, banks().size());
-	}
+		tracker.queueLatest();
+		queued.clear();
 
-	@Test
-	public void goingBackToTheQueuedBankDropsTheHeldChange()
-	{
 		tracker.onBankClosed();
+		tracker.queueLatest();
+		assertTrue(queued.isEmpty());
+
+		// New client run, hours later: same bank.
+		tracker = newTracker();
+		later(Duration.ofHours(2));
+		tracker.onBankClosed();
+		tracker.onHop();
+		tracker.queueLatest();
+		assertTrue(queued.isEmpty());
+
+		// A change, then back to what the server has.
 		deposit(SHARKS, 10);
-		tick(Duration.ofMinutes(1));
 		tracker.onBankClosed();
 		view.bank.remove(view.bank.size() - 1);
-		tick(Duration.ofMinutes(1));
 		tracker.onBankClosed();
-
-		tick(Duration.ofMinutes(20));
-		tracker.flush();
-		assertEquals("the server already has this bank", 1, banks().size());
+		tracker.queueLatest();
+		assertTrue("the server already has this bank", queued.isEmpty());
 	}
 
 	@Test
-	public void logoutHopAndClientCloseQueueTheHeldSnapshotBeforeSessionEnd()
+	public void aHeldReadFromAnEndedSessionIsQueuedAsItIs()
 	{
 		tracker.onBankClosed();
+		tracker.queueLatest();
+		later(Duration.ofMinutes(10));
 		deposit(SHARKS, 10);
-		tick(Duration.ofMinutes(1));
 		tracker.onBankClosed();
-		assertEquals(1, banks().size());
+		Instant read = clock.instant();
+		String readSession = sessionId;
 
-		// FiresidePlugin flushes before SessionTracker emits session.end into the same sink.
-		tracker.flush();
-		queued.add(create(new SessionEnd(SessionEnd.Reason.LOGOUT)));
+		// A hop too soon: held into the next session.
+		tracker.onHop();
+		sessionId = ids.next();
+		later(Duration.ofHours(1));
+		tracker.onHop();
 
 		assertEquals(2, banks().size());
-		int bankAt = queued.indexOf(banks().get(1));
-		int endAt = queued.size() - 1;
-		assertEquals(EventType.SESSION_END, queued.get(endAt).getType());
-		assertTrue("bank before session.end", bankAt < endAt);
-		assertEquals(sessionId, banks().get(1).getSessionId());
-		assertEquals(bankOf(banks().get(1)).getContentHash(), store.get(PROFILE, FiresideConfig.BANK_HASH_KEY));
+		assertEquals(readSession, banks().get(1).getSessionId());
+		assertEquals(read, banks().get(1).getOccurredAt());
 	}
 
 	@Test
-	public void theHashIsStoredOnTheProfileOfTheCaptureEvenIfTheProfileChangedSince()
+	public void theHashAndTimeGoOnTheProfileOfTheRead()
 	{
 		tracker.onBankClosed();
-		deposit(SHARKS, 10);
-		tick(Duration.ofMinutes(1));
-		tracker.onBankClosed();
-		// RuneLite may switch or clear the RS profile during logout, before the flush.
+		// RuneLite may switch or clear the RS profile during logout, before the bank is queued.
 		store.current = null;
-		tracker.flush();
-		assertEquals(bankOf(banks().get(1)).getContentHash(), store.get(PROFILE, FiresideConfig.BANK_HASH_KEY));
+		tracker.queueLatest();
+		assertEquals(bankOf(banks().get(0)).getContentHash(), store.get(PROFILE, FiresideConfig.BANK_HASH_KEY));
+		assertEquals(storedTime(), store.get(PROFILE, FiresideConfig.BANK_QUEUED_AT_KEY));
 	}
 
 	@Test
-	public void anotherAccountHasItsOwnHashAndWindow()
+	public void anotherAccountHasItsOwnHashAndTime()
 	{
 		tracker.onBankClosed();
-		tracker.flush();
+		tracker.onHop();
 		store.current = OTHER_PROFILE;
 		account = OTHER_ACCOUNT;
-		tick(Duration.ofMinutes(1));
+		later(Duration.ofMinutes(1));
 		tracker.onBankClosed();
+		tracker.onHop();
 		assertEquals("same content, other account: sent at once", 2, banks().size());
+		assertEquals(OTHER_ACCOUNT, banks().get(1).getAccountHash());
+	}
+
+	@Test
+	public void aReadForAnotherAccountQueuesTheHeldOneFirst()
+	{
+		tracker.onBankClosed();
+		store.current = OTHER_PROFILE;
+		account = OTHER_ACCOUNT;
+		later(Duration.ofMinutes(1));
+		tracker.onBankClosed();
+		assertEquals(1, banks().size());
+		assertEquals(ACCOUNT, banks().get(0).getAccountHash());
+		tracker.queueLatest();
+		assertEquals(2, banks().size());
 		assertEquals(OTHER_ACCOUNT, banks().get(1).getAccountHash());
 	}
 
@@ -378,14 +453,14 @@ public class BankTrackerTest
 	public void turningBankOffDropsTheHeldSnapshot()
 	{
 		tracker.onBankClosed();
-		deposit(SHARKS, 10);
-		tick(Duration.ofMinutes(1));
-		tracker.onBankClosed();
 		enabled = false;
 		tracker.onSettingsChanged();
-		tracker.flush();
-		tick(Duration.ofMinutes(30));
+		tracker.queueLatest();
+		assertTrue(queued.isEmpty());
+
+		enabled = true;
 		tracker.onBankClosed();
+		tracker.queueLatest();
 		assertEquals(1, banks().size());
 	}
 
@@ -407,30 +482,51 @@ public class BankTrackerTest
 		store.current = PROFILE;
 		inSession = false;
 		tracker.onBankClosed();
-		tracker.flush();
+		inSession = true;
+		tracker.queueLatest();
 		assertTrue(queued.isEmpty());
 		assertNull("no hash for what was not queued", store.get(PROFILE, FiresideConfig.BANK_HASH_KEY));
 
-		inSession = true;
 		tracker.onBankClosed();
+		tracker.queueLatest();
 		assertEquals(1, banks().size());
 	}
 
 	@Test
-	public void potionStorageIsThrottledOnItsOwn()
+	public void potionStorageHasItsOwnHashAndTime()
 	{
 		tracker.onBankClosed();
-		tick(Duration.ofMinutes(1));
+		tracker.queueLatest();
+		later(Duration.ofHours(2));
 		view.potions = new ArrayList<>(Collections.singletonList(new BankView.RawPotion(
 			new int[]{SUPER_COMBAT_1, SUPER_COMBAT_2, SUPER_COMBAT_3, SUPER_COMBAT_4}, 36)));
 		tracker.onBankClosed();
+		tracker.onHop();
 		assertEquals("bank unchanged", 1, banks().size());
-		assertEquals("held", 1, potionEvents().size());
-		tick(Duration.ofMinutes(14));
 		assertEquals(2, potionEvents().size());
 		assertEquals(36, ((PotionStorageSnapshot) potionEvents().get(1).getPayload()).getPotions().get(0)
 			.getDoses());
+		assertEquals(storedTime(), store.get(PROFILE, FiresideConfig.POTION_STORAGE_QUEUED_AT_KEY));
+		assertEquals("the bank's time is unchanged",
+			String.valueOf(START.toEpochMilli()), store.get(PROFILE, FiresideConfig.BANK_QUEUED_AT_KEY));
+	}
+
+	@Test
+	public void anUnreadableOrFutureTimeDoesNotBlockTheHop()
+	{
+		store.set(PROFILE, FiresideConfig.BANK_QUEUED_AT_KEY, "not a time");
+		tracker.onBankClosed();
+		tracker.onHop();
 		assertEquals(1, banks().size());
+
+		// The clock moved back: a stored time in the future must not block the bank for good.
+		store.set(PROFILE, FiresideConfig.BANK_QUEUED_AT_KEY,
+			String.valueOf(clock.instant().plus(Duration.ofHours(5)).toEpochMilli()));
+		later(Duration.ofMinutes(1));
+		deposit(SHARKS, 10);
+		tracker.onBankClosed();
+		tracker.onHop();
+		assertEquals(2, banks().size());
 	}
 
 	@Test
@@ -438,6 +534,7 @@ public class BankTrackerTest
 	{
 		view.bank = new ArrayList<>(Arrays.asList(slot(WHIP, 1), slot(ItemID.BANK_FILLER, 0)));
 		tracker.onBankClosed();
+		tracker.queueLatest();
 		assertTrue(banks().isEmpty());
 		assertEquals("potion storage is still sent", 1, potionEvents().size());
 		assertEquals(Collections.singletonList(BankTracker.SKIPPED_STATUS), statuses);
@@ -448,43 +545,46 @@ public class BankTrackerTest
 
 		view.bank = new ArrayList<>(Arrays.asList(slot(WHIP, 1), slot(ItemID.BANK_FILLER, 1)));
 		tracker.onBankClosed();
+		tracker.queueLatest();
 		assertEquals(1, banks().size());
 		assertEquals(Arrays.asList(BankTracker.SKIPPED_STATUS, null), statuses);
 	}
 
 	@Test
-	public void anOldServerClearsTheHashesSoTheBankIsSentAgainAfterTheUpgrade()
+	public void anOldServerClearsTheHashesAndTimesSoTheBankIsSentAgainAfterTheUpgrade()
 	{
-		// Version unknown (offline): queued as normal, hash stored.
+		// Version unknown (offline): queued as normal, hash and time stored.
 		tracker.onServerContract(null);
 		tracker.onBankClosed();
+		tracker.queueLatest();
 		assertEquals(1, banks().size());
-		String hash = bankOf(banks().get(0)).getContentHash();
-		assertEquals(hash, store.get(PROFILE, FiresideConfig.BANK_HASH_KEY));
+		assertEquals(bankOf(banks().get(0)).getContentHash(), store.get(PROFILE, FiresideConfig.BANK_HASH_KEY));
 		store.set(OTHER_PROFILE, FiresideConfig.BANK_HASH_KEY, "sha256:other");
 		// A held change too.
 		deposit(SHARKS, 1);
-		tick(Duration.ofMinutes(1));
+		later(Duration.ofMinutes(1));
 		tracker.onBankClosed();
 
 		// verify: the server is older than 1.19.0, so it rejects these events.
 		tracker.onServerContract(SemVer.parse("1.18.0"));
 		assertNull(store.get(PROFILE, FiresideConfig.BANK_HASH_KEY));
 		assertNull(store.get(PROFILE, FiresideConfig.POTION_STORAGE_HASH_KEY));
+		assertNull(store.get(PROFILE, FiresideConfig.BANK_QUEUED_AT_KEY));
+		assertNull(store.get(PROFILE, FiresideConfig.POTION_STORAGE_QUEUED_AT_KEY));
 		assertNull("every account", store.get(OTHER_PROFILE, FiresideConfig.BANK_HASH_KEY));
-		tracker.flush();
+		tracker.queueLatest();
 		assertEquals("the held change is dropped", 1, banks().size());
 
 		// Nothing is read while the server is old.
-		tick(Duration.ofMinutes(30));
+		later(Duration.ofMinutes(30));
 		tracker.onBankClosed();
-		tracker.flush();
+		tracker.queueLatest();
 		assertEquals(1, banks().size());
-		assertNull(store.get(PROFILE, FiresideConfig.BANK_HASH_KEY));
 
-		// Upgraded: the next close sends the same bank again, at once.
+		// Upgraded: the same bank is sent again, and a hop may send it (no time stored).
 		tracker.onServerContract(SemVer.parse("1.19.0"));
 		tracker.onBankClosed();
+		tracker.onHop();
 		assertEquals(2, banks().size());
 		assertEquals(2, potionEvents().size());
 	}
