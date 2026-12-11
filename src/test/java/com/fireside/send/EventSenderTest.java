@@ -895,6 +895,9 @@ public class EventSenderTest
 			sender.syncNow();
 			other.syncNow();
 		}
+		// Runs after the submits and syncs above, so the statuses below are not from before them.
+		sender.flush().get();
+		other.flush().get();
 		waitUntil("both queues sent", () -> emptyAndIdle(sender) && emptyAndIdle(other));
 
 		Set<String> all = new HashSet<>(mine);
