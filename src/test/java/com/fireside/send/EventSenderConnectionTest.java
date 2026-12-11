@@ -91,7 +91,8 @@ public class EventSenderConnectionTest
 		sender = new EventSender(executor, queue, new EventJson(RuneLiteAPI.GSON),
 			new IngestClient(http, RuneLiteAPI.GSON), new VerifyClient(http, RuneLiteAPI.GSON),
 			new Backoff(Duration.ofMillis(40), Duration.ofMillis(200), new Random(1)), Clock.systemUTC(),
-			Duration.ofHours(1), debounce, statuses::add);
+			new EventSender.Timing(Duration.ofHours(1), debounce, Duration.ofMillis(100), Duration.ofHours(1)),
+			statuses::add);
 		sender.start(initial);
 		sender.flush().get();
 		return sender;
@@ -219,7 +220,7 @@ public class EventSenderConnectionTest
 
 		// ...and the next batch (an AFK period, say) goes through while verify still fails.
 		submit(1);
-		sender.sendNow();
+		sender.syncNow();
 		SenderStatus after = await("sent", s -> server.stored.size() == 1 && s.getQueueSize() == 0
 			&& !s.getConnection().isChecking());
 		assertEquals(0, after.getConnection().getConsecutiveFailures());
@@ -273,7 +274,7 @@ public class EventSenderConnectionTest
 		// No retries, and login does not check either.
 		sender.onLogin();
 		submit(1);
-		sender.sendNow();
+		sender.syncNow();
 		quiet();
 		assertEquals(requests, server.server.getRequestCount());
 
@@ -306,7 +307,7 @@ public class EventSenderConnectionTest
 		awaitConnected();
 		submit(1);
 		server.script.add(batch -> new MockResponse().setResponseCode(401));
-		sender.sendNow();
+		sender.syncNow();
 		await("stopped", s -> s.getState() == SenderStatus.State.STOPPED);
 
 		sender.testConnection();
@@ -332,6 +333,20 @@ public class EventSenderConnectionTest
 	}
 
 	@Test
+	public void configChangesOnlyCheckTheConnection() throws Exception
+	{
+		start(good());
+		awaitConnected();
+		submit(5);
+		sender.updateSettings(new SenderSettings(false, server.url(), FakeIngestServer.KEY));
+		sender.updateSettings(good());
+		await("checked again", s -> server.verifyCalls == 2 && !s.getConnection().isChecking());
+		quiet();
+		assertEquals(0, server.batches.size());
+		assertEquals(5, sender.getStatus().getQueueSize());
+	}
+
+	@Test
 	public void nothingIsSentWithoutUrlKeyAndSendingOn() throws Exception
 	{
 		SenderSettings[] incomplete = {
@@ -345,8 +360,8 @@ public class EventSenderConnectionTest
 			sender.updateSettings(settings);
 			sender.onLogin();
 			sender.testConnection();
-			submit(EventSender.SEND_THRESHOLD + 1);
-			sender.sendNow();
+			submit(51);
+			sender.syncNow();
 			sender.onIconContact(true, false);
 			quiet();
 			SenderStatus status = sender.getStatus();

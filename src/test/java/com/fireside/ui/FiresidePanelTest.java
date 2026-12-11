@@ -37,7 +37,8 @@ public class FiresidePanelTest
 				}
 			});
 		});
-		assertTrue(buttons.toString(), buttons.contains("Send now"));
+		assertTrue(buttons.toString(), buttons.contains("Sync now"));
+		assertTrue(buttons.toString(), !buttons.contains("Send now"));
 		assertTrue(buttons.toString(), buttons.stream().noneMatch(b -> b.contains("folder")));
 		assertNotNull("queue folder path is shown", path[0]);
 		// Selectable so it can be copied, but not editable.
@@ -47,12 +48,12 @@ public class FiresidePanelTest
 	}
 
 	@Test
-	public void clockTickOnlyChangesTheStatusTextAndLastContact() throws Exception
+	public void clockTickOnlyChangesTheStatusTextAndLastSync() throws Exception
 	{
 		SwingUtilities.invokeAndWait(() ->
 		{
 			FiresidePanel panel = new FiresidePanel(() -> {}, () -> {}, () -> {}, FOLDER);
-			StatusView first = StatusView.forTest(StatusView.Level.OK, "Connected", "Last contact: 1 s ago.",
+			StatusView first = StatusView.forTest(StatusView.Level.OK, "Connected", "Last sync: 1 s ago.",
 				java.util.Collections.singletonList("A warning"));
 			panel.render(first, "http://127.0.0.1:3100", true, null, "1 s ago", false, true);
 			List<String> labels = new ArrayList<>();
@@ -63,7 +64,9 @@ public class FiresidePanelTest
 					labels.add(((javax.swing.JLabel) c).getText());
 				}
 			});
-			assertTrue(labels.toString(), labels.contains("Last contact"));
+			assertTrue(labels.toString(), labels.contains("Last sync"));
+			assertTrue(labels.toString(), labels.contains("Next sync"));
+			assertTrue(labels.toString(), !labels.contains("Last contact"));
 			assertTrue(labels.toString(), labels.contains("1 s ago"));
 			assertTrue(labels.toString(), !labels.contains("Last test"));
 

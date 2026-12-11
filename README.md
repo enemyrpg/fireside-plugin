@@ -56,7 +56,7 @@ and the tests.
 4. Open the plugin's side panel. The plugin checks the connection by itself
    (at start-up, a couple of seconds after you change the settings, and at
    login), and every answer from the server updates the status: **Connected**
-   with the time of the last contact, **retrying** while the server can't be
+   with the time of the last sync, **retrying** while the server can't be
    reached, **Server busy** when it asks the plugin to wait, or what is wrong
    (invalid API key, wrong server URL, server too old). It also warns if your
    clock is more than a minute off, or if the key would be sent unencrypted
@@ -153,9 +153,9 @@ The full list, field by field, and what the server stores and for how long:
 [What data Fireside collects](https://github.com/enemyrpg/fireside/blob/main/docs/data-collected.md).
 
 ## Queue and sending
-Events are written to a queue on disk first and sent in batches: every 30
-seconds, when 50 events are waiting, at logout, and when you press **Send
-now** in the side panel. An event is only removed from the queue once the
+Events are written to a queue on disk first and sent in batches: at login
+and logout, when you press **Sync now** in the side panel, when you get a
+raid purple, and otherwise at most every hour. An event is only removed from the queue once the
 server has confirmed it, so nothing is lost while the server is down; the
 plugin retries with increasing waits (up to 5 minutes).
 

@@ -63,7 +63,12 @@ import okhttp3.Call;
  * <b>When.</b> Only while sending is on, the server is configured, "Upload item
  * icons" is on and the server's contract (from the sender's {@code verify}) is
  * at least {@link Contract#ICONS_VERSION} and {@link Contract#REQUIRED_VERSION}.
- * An older server gets no icon requests, like it gets no events.
+ * An older server gets no icon requests, like it gets no events. And only right
+ * after a successful sync of events ({@link #onSynced}): that opens a window in
+ * which the icon work waiting then (and what comes up while it is open) is
+ * done. The window closes when nothing is left, or at the first temporary
+ * failure; the rest waits for the next sync. Collecting IDs and loading images
+ * (no network) also happen outside the window.
  * <p>
  * <b>The import.</b> {@link #importAll} takes the icons of the whole
  * collection log, all skills and all bosses/raids ({@link IconCatalog}) through
@@ -204,6 +209,10 @@ public class IconUploader
 	private ScheduledFuture<?> pumpFuture;
 	@Nullable
 	private Instant pumpAt;
+	/** Right after a successful sync: icon requests may be made until the work is done. */
+	private boolean syncWindow;
+	/** A sync came while the request in flight was running: a failure of that request keeps the window. */
+	private boolean syncedDuringRequest;
 
 	public IconUploader(ScheduledExecutorService executor, IconClient client, IconImages images, Backoff backoff,
 		Clock clock, Timing timing)
@@ -266,6 +275,23 @@ public class IconUploader
 					heldImport = null;
 					beginImport(catalog);
 				}
+			}
+			pump();
+		});
+	}
+
+	/**
+	 * After a successful sync of events (on the sender's thread): icon requests
+	 * may run now, until the waiting work is done or a request fails.
+	 */
+	public void onSynced()
+	{
+		post(() ->
+		{
+			syncWindow = true;
+			if (busy)
+			{
+				syncedDuringRequest = true;
 			}
 			pump();
 		});
@@ -474,12 +500,17 @@ public class IconUploader
 	/** Starts the next request if one is due. */
 	private void pump()
 	{
-		if (!active() || busy || unauthorized || !contractOk())
+		if (!syncWindow || !active() || busy || unauthorized || !contractOk())
 		{
 			return;
 		}
 		if (ready.isEmpty() && pending.isEmpty() && importPending.isEmpty())
 		{
+			if (toLoad.isEmpty() && importToLoad.isEmpty() && loading.isEmpty())
+			{
+				// All done: the next icon request waits for the next sync.
+				syncWindow = false;
+			}
 			return;
 		}
 		Instant now = clock.instant();
@@ -515,6 +546,7 @@ public class IconUploader
 		take(importPending, keys);
 		int gen = generation;
 		busy = true;
+		syncedDuringRequest = false;
 		try
 		{
 			call = client.wanted(settings.url(), settings.getApiKey(), keys,
@@ -524,6 +556,7 @@ public class IconUploader
 		{
 			log.warn("Could not start an icon request", e);
 			busy = false;
+			syncWindow = false;
 			askAgain(keys);
 			retryLater(null);
 		}
@@ -650,6 +683,8 @@ public class IconUploader
 					log.debug("Item icon {} did not load in time; skipped", key.getItemId());
 				}
 				skip(key);
+				// May have been the last work of the sync window.
+				pump();
 			}
 		}), timing.getLoadTimeout().toMillis(), TimeUnit.MILLISECONDS);
 		loading.put(key, timeout);
@@ -698,6 +733,7 @@ public class IconUploader
 				log.debug("Item icon {} is empty or too large; skipped", key.getItemId());
 			}
 			skip(key);
+			pump();
 			return;
 		}
 		if (ready.size() >= MAX_READY)
@@ -746,6 +782,7 @@ public class IconUploader
 		}
 		int gen = generation;
 		busy = true;
+		syncedDuringRequest = false;
 		uploading = new ArrayList<>();
 		for (IconClient.Icon icon : batch)
 		{
@@ -760,6 +797,7 @@ public class IconUploader
 		{
 			log.warn("Could not start an icon upload", e);
 			busy = false;
+			syncWindow = false;
 			uploading = new ArrayList<>();
 			putBack(batch);
 			retryLater(null);
@@ -822,6 +860,9 @@ public class IconUploader
 				unauthorized = true;
 				break;
 			default:
+				// The rest waits for the next sync (and at least the backoff), unless one came meanwhile.
+				syncWindow = syncedDuringRequest;
+				syncedDuringRequest = false;
 				retryLater(result.getRetryAfter());
 				break;
 		}

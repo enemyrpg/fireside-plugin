@@ -18,7 +18,7 @@ import javax.annotation.Nullable;
 /**
  * What the panel shows at the top, computed from the config and the sender's
  * connection status. Pure, so it can be tested without Swing. Depends on the
- * time ("Last contact: 12 s ago", and "Connected" turning into "retrying"), so
+ * time ("Last sync: 12 min ago", and "Connected" turning into "retrying"), so
  * the panel recomputes it every second.
  */
 public final class StatusView
@@ -56,7 +56,7 @@ public final class StatusView
 	/**
 	 * @param sendingEnabled "Send data" in the config
 	 * @param status         the sender's latest status
-	 * @param now            the current time, for "Last contact" and the 2-minute rule
+	 * @param now            the current time, for "Last sync" and the 2-minute rule
 	 * @param lootTrackerOff sending loot is on, but RuneLite's Loot Tracker
 	 *     plugin (which posts the loot events) is not running
 	 * @param dataWarning a line about data that was not sent (e.g. a skipped
@@ -144,11 +144,11 @@ public final class StatusView
 			case CONNECTED:
 				return new StatusView(warnings.isEmpty() ? Level.OK : Level.WARNING,
 					warnings.isEmpty() ? "Connected" : "Connected with warnings",
-					"Last contact: " + ago(connection.getLastContactAt(), now) + ".", warnings);
+					lastSync(status, now), warnings);
 			case RETRYING:
 				return new StatusView(Level.WARNING, connection.isRateLimited()
 					? "Server busy – retrying" : "Can't reach the server – retrying",
-					retryMessage(connection, now, zone), warnings);
+					retryMessage(status, now, zone), warnings);
 			case UNKNOWN:
 			default:
 				return new StatusView(Level.BUSY, "Checking…", "Contacting " + url + " …", warnings);
@@ -168,8 +168,15 @@ public final class StatusView
 		return kept;
 	}
 
-	private static String retryMessage(ConnectionStatus connection, Instant now, ZoneId zone)
+	private static String lastSync(SenderStatus status, Instant now)
 	{
+		return status.getLastSyncAt() != null ? "Last sync: " + ago(status.getLastSyncAt(), now) + "."
+			: "Not synced yet. " + QueueView.SYNC_RULE;
+	}
+
+	private static String retryMessage(SenderStatus status, Instant now, ZoneId zone)
+	{
+		ConnectionStatus connection = status.getConnection();
 		StringBuilder sb = new StringBuilder();
 		if (connection.getFailureDetail() != null)
 		{
@@ -181,15 +188,15 @@ public final class StatusView
 			sb.append("Next attempt at ")
 				.append(DateTimeFormatter.ofPattern("HH:mm:ss").withZone(zone).format(next)).append(". ");
 		}
-		if (connection.getLastContactAt() != null)
+		if (status.getLastSyncAt() != null)
 		{
-			sb.append("Last contact: ").append(ago(connection.getLastContactAt(), now)).append(". ");
+			sb.append("Last sync: ").append(ago(status.getLastSyncAt(), now)).append(". ");
 		}
 		sb.append("Events are kept and sent when the server answers.");
 		return sb.toString();
 	}
 
-	/** "12 s ago", "3 min ago", "2 h ago"; "–" when there was no contact. */
+	/** "12 s ago", "3 min ago", "2 h ago"; "–" when there is no time. */
 	public static String ago(@Nullable Instant at, Instant now)
 	{
 		if (at == null)

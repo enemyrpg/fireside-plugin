@@ -186,7 +186,8 @@ public final class VerifyResult
 		{
 			warnings.add("Your computer's clock is " + formatDuration(skew.abs())
 				+ (skew.isNegative() ? " ahead of" : " behind")
-				+ " the server's. Turn on automatic time sync (NTP) on both machines, or sessions may be closed too early.");
+				+ " the server's. Turn on automatic time sync (NTP) on both machines, or your sessions and events "
+				+ "show at the wrong time on the dashboard.");
 		}
 
 		SemVer required = SemVer.parse(Contract.REQUIRED_VERSION);

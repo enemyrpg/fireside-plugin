@@ -7,6 +7,7 @@ import com.fireside.bank.BankTracker;
 import com.fireside.bank.ClientBankView;
 import com.fireside.bank.RsProfileHashStore;
 import com.fireside.event.EventJson;
+import com.fireside.event.EventType;
 import com.fireside.event.LootItem;
 import com.fireside.event.LootSource;
 import com.fireside.event.Event;
@@ -97,7 +98,7 @@ import net.runelite.client.util.LinkBrowser;
 public class FiresidePlugin extends Plugin
 {
 	private static final SemVer NAMED_ICONS_VERSION = SemVer.parse(Contract.NAMED_ICONS_VERSION);
-	/** How often "Last contact: 12 s ago" is redrawn (no network calls). */
+	/** How often "Last sync: 12 min ago" is redrawn (no network calls). */
 	private static final int CLOCK_TICK_MS = 1000;
 
 	@Inject
@@ -206,7 +207,7 @@ public class FiresidePlugin extends Plugin
 	private NavigationButton navigationButton;
 	/** The sender's latest status. */
 	private SenderStatus senderStatus = SenderStatus.STARTING_STATUS;
-	/** Redraws the status line and "Last contact" every second. */
+	/** Redraws the status line and "Last sync" every second. */
 	private Timer clockTimer;
 
 	@Override
@@ -226,7 +227,7 @@ public class FiresidePlugin extends Plugin
 		EventQueue queue = new EventQueue(queueDir, gson, Clock.systemUTC());
 		sender = new EventSender(executor, queue, eventJson, ingestClient, verifyClient,
 			new Backoff(Backoff.DEFAULT_BASE, Backoff.DEFAULT_MAX, new SecureRandom()), Clock.systemUTC(),
-			EventSender.SEND_INTERVAL, status -> SwingUtilities.invokeLater(() -> onSenderStatus(status)));
+			EventSender.Timing.DEFAULT, status -> SwingUtilities.invokeLater(() -> onSenderStatus(status)));
 		iconExecutor = new ScheduledThreadPoolExecutor(1, r ->
 		{
 			Thread thread = new Thread(r, Branding.DISPLAY_NAME + " icons");
@@ -271,6 +272,8 @@ public class FiresidePlugin extends Plugin
 				petTracker.onServerContract(version);
 			}
 		});
+		// Icons are uploaded only right after a successful sync.
+		sender.setSyncListener(contractIcons::onSynced);
 		sender.start(senderSettings());
 
 		EventSender queueSink = sender;
@@ -280,6 +283,11 @@ public class FiresidePlugin extends Plugin
 		{
 			queueSink.submit(event);
 			iconSink.collect(event);
+			if (event.getType() == EventType.RAID_SPECIAL_LOOT)
+			{
+				// A purple is sent at raid end, with the rest of the queue.
+				queueSink.syncSoon();
+			}
 		};
 		if (checkpointStore == null)
 		{
@@ -353,8 +361,13 @@ public class FiresidePlugin extends Plugin
 		clientThread.invoke(() ->
 		{
 			tracker.onGameState(client.getGameState());
-			// Started at the login screen: the next login checks the connection.
+			// Started at the login screen: the next login checks the connection and syncs.
 			awaitingLogin = client.getGameState() != GameState.LOGGED_IN;
+			if (!awaitingLogin)
+			{
+				// Turned on mid-game: a login too, so its session.start goes right away.
+				queueSink.onLogin();
+			}
 			tracker.setEnabled(config.sendingEnabled());
 			IconImporter importer = iconImporter;
 			if (importer != null && client.getGameState() == GameState.LOGGED_IN)
@@ -363,7 +376,7 @@ public class FiresidePlugin extends Plugin
 			}
 		});
 
-		panel = new FiresidePanel(this::testConnection, this::openDashboard, this::sendNow,
+		panel = new FiresidePanel(this::testConnection, this::openDashboard, this::syncNow,
 			queueDir.toString());
 		navigationButton = NavigationButton.builder()
 			.tooltip(Branding.DISPLAY_NAME)
@@ -825,12 +838,12 @@ public class FiresidePlugin extends Plugin
 		return new SenderSettings(config.sendingEnabled(), config.serverUrl(), config.apiKey());
 	}
 
-	/** "Send now" button, on the EDT. */
-	private void sendNow()
+	/** "Sync now" button, on the EDT. */
+	private void syncNow()
 	{
 		if (sender != null)
 		{
-			sender.sendNow();
+			sender.syncNow();
 		}
 	}
 
@@ -873,7 +886,7 @@ public class FiresidePlugin extends Plugin
 		Instant now = Instant.now();
 		ConnectionStatus connection = senderStatus.getConnection();
 		panel.render(statusView(now), url, config.sendingEnabled(), connection.getVerifyResponse(),
-			StatusView.ago(connection.getLastContactAt(), now), connection.isManualCheck(),
+			StatusView.ago(senderStatus.getLastSyncAt(), now), connection.isManualCheck(),
 			ServerUrl.parse(url) != null);
 	}
 
@@ -885,7 +898,7 @@ public class FiresidePlugin extends Plugin
 			return;
 		}
 		Instant now = Instant.now();
-		panel.updateTimeText(statusView(now), StatusView.ago(senderStatus.getConnection().getLastContactAt(), now));
+		panel.updateTimeText(statusView(now), StatusView.ago(senderStatus.getLastSyncAt(), now));
 	}
 
 	private StatusView statusView(Instant now)
