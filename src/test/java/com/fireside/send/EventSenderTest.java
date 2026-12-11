@@ -12,9 +12,11 @@ import com.google.gson.JsonParser;
 import com.networknt.schema.JsonSchema;
 import com.fireside.Contract;
 import com.fireside.contract.ContractPackage;
+import com.fireside.event.AccountType;
 import com.fireside.event.Event;
 import com.fireside.event.EventJson;
 import com.fireside.event.Kc;
+import com.fireside.event.SessionStart;
 import com.fireside.event.UuidV7Generator;
 import com.fireside.net.IngestClient;
 import com.fireside.net.VerifyClient;
@@ -107,8 +109,17 @@ public class EventSenderTest
 		return folder.getRoot().toPath().resolve("queue");
 	}
 
-	/** A sender with a short backoff and no 30 s timer (tests trigger sends themselves). */
+	/** Delays for most tests: the hourly timer never fires, the rest is short. */
+	private static final EventSender.Timing TIMING = new EventSender.Timing(Duration.ofHours(1),
+		Duration.ofMillis(50), Duration.ofMillis(100), Duration.ofHours(1));
+
+	/** A sender with a short backoff and no hourly sync in practice (tests trigger syncs themselves). */
 	private EventSender newSender(SenderSettings initial)
+	{
+		return newSender(initial, TIMING);
+	}
+
+	private EventSender newSender(SenderSettings initial, EventSender.Timing timing)
 	{
 		ScheduledThreadPoolExecutor executor = new ScheduledThreadPoolExecutor(1);
 		executor.setRemoveOnCancelPolicy(true);
@@ -118,14 +129,19 @@ public class EventSenderTest
 		EventSender s = new EventSender(executor, queue, json, new IngestClient(http, RuneLiteAPI.GSON),
 			new VerifyClient(http, RuneLiteAPI.GSON),
 			new Backoff(Duration.ofMillis(40), Duration.ofMillis(200), new Random(1)),
-			Clock.systemUTC(), Duration.ofHours(1), Duration.ofMillis(50), statuses::add);
+			Clock.systemUTC(), timing, statuses::add);
 		s.start(initial);
 		return s;
 	}
 
 	private EventSender startSender() throws Exception
 	{
-		sender = newSender(settings);
+		return startSender(TIMING);
+	}
+
+	private EventSender startSender(EventSender.Timing timing) throws Exception
+	{
+		sender = newSender(settings, timing);
 		sender.flush().get();
 		if (settings.isEnabled() && settings.isConfigured())
 		{
@@ -148,6 +164,23 @@ public class EventSenderTest
 			s.submit(event);
 		}
 		return submitted;
+	}
+
+	private String submitSessionStart(EventSender s)
+	{
+		Event event = Event.create(ids, 1234567890123456789L, Instant.now(), sessionId,
+			new SessionStart("Test Main", AccountType.NORMAL, 301, Collections.emptyList(), "0.2.0"));
+		s.submit(event);
+		return event.getEventId();
+	}
+
+	/** Waits {@code ms} and checks that nothing was sent in that time. */
+	private void assertNoBatchFor(long ms) throws Exception
+	{
+		int before = server.batches.size();
+		TimeUnit.MILLISECONDS.sleep(ms);
+		sender.flush().get();
+		assertEquals(before, server.batches.size());
 	}
 
 	private SenderStatus await(String what, Predicate<SenderStatus> condition) throws Exception
@@ -199,7 +232,7 @@ public class EventSenderTest
 	{
 		startSender();
 		List<String> submitted = submit(sender, 3);
-		sender.sendNow();
+		sender.syncNow();
 		SenderStatus done = awaitEmptyQueue();
 
 		assertEquals(submitted, server.stored);
@@ -219,27 +252,161 @@ public class EventSenderTest
 			assertTrue(ContractPackage.validate(event, e.toString()).isEmpty()));
 	}
 
+	// ---- Triggers ---------------------------------------------------------------
+
 	@Test
-	public void sendsWhenTheQueueReachesTheThreshold() throws Exception
+	public void nothingIsSentBetweenTriggers() throws Exception
 	{
 		startSender();
-		submit(sender, EventSender.SEND_THRESHOLD - 1);
-		sender.flush().get();
+		// Far more than the old threshold of 50, and a config change that changes nothing.
+		submit(sender, 120);
+		sender.updateSettings(settings);
+		assertNoBatchFor(500);
 		assertEquals(0, server.batches.size());
-
-		submit(sender, 1);
-		awaitEmptyQueue();
-		assertEquals(EventSender.SEND_THRESHOLD, server.stored.size());
+		assertEquals(120, sender.getStatus().getQueueSize());
+		assertNull(sender.getStatus().getLastSyncAt());
 	}
 
 	@Test
-	public void logoutSends() throws Exception
+	public void logoutSyncs() throws Exception
 	{
 		startSender();
 		submit(sender, 2);
 		sender.onLogout();
-		awaitEmptyQueue();
+		SenderStatus done = awaitEmptyQueue();
 		assertEquals(2, server.stored.size());
+		assertNotNull(done.getLastSyncAt());
+	}
+
+	@Test
+	public void syncNowSyncs() throws Exception
+	{
+		startSender();
+		submit(sender, 3);
+		sender.syncNow();
+		SenderStatus done = awaitEmptyQueue();
+		assertEquals(1, server.batches.size());
+		assertNotNull(done.getLastSyncAt());
+	}
+
+	@Test
+	public void loginSyncsOnceWhenItsSessionStartIsQueued() throws Exception
+	{
+		startSender();
+		List<String> left = submit(sender, 2); // left from before, e.g. a crash
+		int verifies = server.verifyCalls;
+		sender.onLogin();
+		await("login check", s -> server.verifyCalls == verifies + 1 && !s.getConnection().isChecking());
+		// session.start comes a tick or more after the login: nothing is sent before it.
+		assertNoBatchFor(300);
+		assertEquals(0, server.batches.size());
+
+		String start = submitSessionStart(sender);
+		awaitEmptyQueue();
+		assertEquals(1, server.batches.size());
+		List<String> expected = new ArrayList<>(left);
+		expected.add(start);
+		assertEquals(expected, server.stored);
+
+		// Later events, and a second session.start (a world hop), wait for the next trigger.
+		submit(sender, 1);
+		submitSessionStart(sender);
+		assertNoBatchFor(300);
+		assertEquals(1, server.batches.size());
+	}
+
+	@Test
+	public void loginWithoutSessionStartIsForgottenAndAHopSendsNothing() throws Exception
+	{
+		startSender(new EventSender.Timing(Duration.ofHours(1), Duration.ofMillis(50), Duration.ofMillis(100),
+			Duration.ofMillis(200)));
+		submit(sender, 2);
+		sender.onLogin();
+		// No session.start within the timeout: the login is forgotten.
+		assertNoBatchFor(500);
+		// A world hop: a session.start without a login.
+		submitSessionStart(sender);
+		assertNoBatchFor(300);
+		assertEquals(0, server.batches.size());
+		assertEquals(3, sender.getStatus().getQueueSize());
+	}
+
+	@Test
+	public void logoutAndSendingOffForgetTheLogin() throws Exception
+	{
+		startSender();
+		int verifies = server.verifyCalls;
+		sender.onLogin();
+		await("login check", s -> server.verifyCalls == verifies + 1 && !s.getConnection().isChecking());
+		sender.onLogout(); // before the session.start: the queue is empty, nothing to send
+		sender.flush().get();
+		submitSessionStart(sender);
+		assertNoBatchFor(300);
+		assertEquals(0, server.batches.size());
+
+		sender.onLogin();
+		sender.updateSettings(new SenderSettings(false, server.url(), FakeIngestServer.KEY));
+		sender.updateSettings(settings);
+		submitSessionStart(sender);
+		assertNoBatchFor(300);
+		assertEquals(0, server.batches.size());
+	}
+
+	@Test
+	public void aPurpleSyncsTheWholeQueueShortlyAfter() throws Exception
+	{
+		startSender();
+		List<String> submitted = submit(sender, 3);
+		sender.syncSoon();
+		sender.syncSoon(); // a second purple of the same raid
+		awaitEmptyQueue();
+		assertEquals(1, server.batches.size());
+		assertEquals(submitted, server.stored);
+	}
+
+	@Test
+	public void theTimerIsMeasuredFromTheLastSuccessfulSync() throws Exception
+	{
+		Duration interval = Duration.ofMillis(1500);
+		startSender(new EventSender.Timing(interval, Duration.ofMillis(50), Duration.ofMillis(100),
+			Duration.ofHours(1)));
+		submit(sender, 1);
+		sender.syncNow();
+		SenderStatus synced = awaitEmptyQueue();
+		assertEquals(synced.getLastSyncAt().plus(interval), synced.getNextSyncAt());
+
+		// A failed sync does not move the timer.
+		Instant next = synced.getNextSyncAt();
+		submit(sender, 1);
+		server.script.add(batch -> new MockResponse().setResponseCode(503));
+		sender.syncNow();
+		await("retrying", s -> s.getState() == SenderStatus.State.RETRYING);
+		assertEquals(next, sender.getStatus().getNextSyncAt());
+		SenderStatus retried = awaitEmptyQueue();
+		assertEquals(retried.getLastSyncAt().plus(interval), retried.getNextSyncAt());
+
+		// Nothing is sent until the timer, then it syncs on its own.
+		Instant lastSync = retried.getLastSyncAt();
+		int batches = server.batches.size();
+		submit(sender, 2);
+		sender.flush().get();
+		assertEquals(batches, server.batches.size());
+		SenderStatus timed = await("timer sync", s -> s.getQueueSize() == 0 && s.getLastSyncAt() != null
+			&& s.getLastSyncAt().isAfter(lastSync));
+		assertEquals(batches + 1, server.batches.size());
+		assertFalse(Duration.between(lastSync, timed.getLastSyncAt()).compareTo(interval) < 0);
+	}
+
+	@Test
+	public void theTimerWithAnEmptyQueueOnlyStartsAgain() throws Exception
+	{
+		Duration interval = Duration.ofMillis(300);
+		startSender(new EventSender.Timing(interval, Duration.ofMillis(50), Duration.ofMillis(100),
+			Duration.ofHours(1)));
+		Instant first = sender.getStatus().getNextSyncAt();
+		await("timer again", s -> s.getNextSyncAt() != null && s.getNextSyncAt().isAfter(first));
+		assertEquals(0, server.batches.size());
+		assertNull(sender.getStatus().getLastSyncAt());
 	}
 
 	@Test
@@ -247,13 +414,11 @@ public class EventSenderTest
 	{
 		startSender();
 		List<String> submitted = submit(sender, 1201);
-		sender.sendNow();
+		sender.syncNow();
 		awaitEmptyQueue();
 		List<Integer> sizes = server.batches.stream().map(b -> b.eventIds.size()).collect(Collectors.toList());
-		// The threshold may send a first small batch while the events are still being submitted.
-		assertTrue(sizes.toString(), sizes.stream().allMatch(n -> n <= EventSender.MAX_BATCH_EVENTS));
-		assertEquals(1201, sizes.stream().mapToInt(Integer::intValue).sum());
-		assertTrue(sizes.toString(), sizes.stream().filter(n -> n == EventSender.MAX_BATCH_EVENTS).count() >= 2);
+		// One sync, drained over several batches.
+		assertEquals(Arrays.asList(500, 500, 201), sizes);
 		assertEquals(submitted, server.stored);
 		for (FakeIngestServer.Batch b : server.batches)
 		{
@@ -274,7 +439,7 @@ public class EventSenderTest
 				+ "{\"index\":3,\"eventId\":null,\"error\":\"eventId: Invalid input\"}]}";
 			return FakeIngestServer.json(200, body);
 		});
-		sender.sendNow();
+		sender.syncNow();
 		SenderStatus status = await("one left", s -> s.getQueueSize() == 1 && s.getRejectedCount() == 2
 			&& s.getState() == SenderStatus.State.IDLE);
 		assertEquals(2, status.getLastSentCount());
@@ -289,7 +454,7 @@ public class EventSenderTest
 		assertEquals("eventId: Invalid input", log.get(1).get("error").getAsString());
 
 		// The event the server didn't mention is still queued and goes next time.
-		sender.sendNow();
+		sender.syncNow();
 		awaitEmptyQueue();
 		assertEquals(submitted.get(4), server.batches.get(1).eventIds.get(0));
 	}
@@ -300,7 +465,7 @@ public class EventSenderTest
 		startSender();
 		List<String> submitted = submit(sender, 2);
 		server.script.add(batch -> FakeIngestServer.json(200, "<html>proxy</html>"));
-		sender.sendNow();
+		sender.syncNow();
 		awaitEmptyQueue();
 		assertEquals(2, server.batches.size());
 		assertEquals(submitted, server.stored);
@@ -316,7 +481,7 @@ public class EventSenderTest
 		List<String> submitted = submit(sender, 3);
 		server.script.add(batch -> FakeIngestServer.json(400,
 			"{\"error\":{\"code\":\"BAD_REQUEST\",\"message\":\"Invalid JSON\",\"details\":[]}}"));
-		sender.sendNow();
+		sender.syncNow();
 		SenderStatus status = await("error log", s -> s.getRejectedCount() == 3 && s.getQueueSize() == 0
 			&& s.getState() == SenderStatus.State.IDLE);
 		assertNull(status.getLastSentAt());
@@ -333,7 +498,7 @@ public class EventSenderTest
 		startSender();
 		List<String> submitted = submit(sender, 10);
 		server.script.add(batch -> new MockResponse().setResponseCode(413));
-		sender.sendNow();
+		sender.syncNow();
 		awaitEmptyQueue();
 		List<Integer> sizes = server.batches.stream().map(b -> b.eventIds.size()).collect(Collectors.toList());
 		assertEquals(Arrays.asList(10, 5, 5), sizes);
@@ -347,7 +512,7 @@ public class EventSenderTest
 		startSender();
 		List<String> submitted = submit(sender, 1);
 		server.script.add(batch -> new MockResponse().setResponseCode(413));
-		sender.sendNow();
+		sender.syncNow();
 		await("error log", s -> s.getRejectedCount() == 1 && s.getQueueSize() == 0);
 		JsonObject entry = errorLog().get(0);
 		assertEquals(413, entry.get("httpStatus").getAsInt());
@@ -362,23 +527,23 @@ public class EventSenderTest
 		startSender();
 		submit(sender, 2);
 		server.script.add(batch -> new MockResponse().setResponseCode(401));
-		sender.sendNow();
+		sender.syncNow();
 		SenderStatus stopped = await("stopped", s -> s.getState() == SenderStatus.State.STOPPED);
 		assertEquals(SenderStatus.StopReason.UNAUTHORIZED, stopped.getStopReason());
 		assertEquals(2, stopped.getQueueSize());
 
-		// Send now, the threshold and logout do nothing while stopped.
-		submit(sender, EventSender.SEND_THRESHOLD);
-		sender.sendNow();
+		// Sync now and logout do nothing while stopped.
+		submit(sender, 50);
+		sender.syncNow();
 		sender.onLogout();
 		sender.flush().get();
 		assertEquals(1, server.batches.size());
 
-		// A new key resumes sending.
+		// A new key resumes the pending sync.
 		sender.updateSettings(new SenderSettings(true, server.url(), "fs_other_key"));
 		sender.updateSettings(settings);
 		awaitEmptyQueue();
-		assertEquals(EventSender.SEND_THRESHOLD + 2, server.stored.size());
+		assertEquals(52, server.stored.size());
 	}
 
 	@Test
@@ -387,7 +552,7 @@ public class EventSenderTest
 		startSender();
 		submit(sender, 2);
 		server.script.add(batch -> new MockResponse().setResponseCode(404));
-		sender.sendNow();
+		sender.syncNow();
 		SenderStatus stopped = await("stopped", s -> s.getState() == SenderStatus.State.STOPPED);
 		assertEquals(SenderStatus.StopReason.NOT_FOUND, stopped.getStopReason());
 		assertTrue(stopped.getDetail().contains("404"));
@@ -411,7 +576,7 @@ public class EventSenderTest
 		settings = new SenderSettings(true, server.url(), "fs_revoked_key");
 		startSender();
 		submit(sender, 1);
-		sender.sendNow();
+		sender.syncNow();
 		SenderStatus stopped = await("stopped", s -> s.getState() == SenderStatus.State.STOPPED);
 		assertEquals(SenderStatus.StopReason.UNAUTHORIZED, stopped.getStopReason());
 		assertEquals(0, server.batches.size());
@@ -424,7 +589,7 @@ public class EventSenderTest
 		submit(sender, 1);
 		server.script.add(batch -> new MockResponse().setResponseCode(301)
 			.setHeader("Location", "https://example.invalid/"));
-		sender.sendNow();
+		sender.syncNow();
 		SenderStatus stopped = await("stopped", s -> s.getState() == SenderStatus.State.STOPPED);
 		assertEquals(SenderStatus.StopReason.REDIRECT, stopped.getStopReason());
 		assertEquals(1, server.batches.size());
@@ -439,7 +604,7 @@ public class EventSenderTest
 		startSender();
 		List<String> submitted = submit(sender, 1);
 		server.script.add(batch -> new MockResponse().setResponseCode(429).setHeader("Retry-After", "1"));
-		sender.sendNow();
+		sender.syncNow();
 		await("retrying", s -> s.getState() == SenderStatus.State.RETRYING && s.getRetryAt() != null);
 		awaitEmptyQueue();
 		assertEquals(submitted, server.stored);
@@ -455,7 +620,7 @@ public class EventSenderTest
 		server.script.add(batch -> new MockResponse().setResponseCode(500));
 		server.script.add(batch -> new MockResponse().setResponseCode(503));
 		server.script.add(batch -> new MockResponse().setResponseCode(502));
-		sender.sendNow();
+		sender.syncNow();
 		SenderStatus retrying = await("retrying", s -> s.getState() == SenderStatus.State.RETRYING);
 		assertTrue(retrying.getDetail(), retrying.getDetail().contains("HTTP 50"));
 		awaitEmptyQueue();
@@ -474,7 +639,7 @@ public class EventSenderTest
 			server.acceptAll(batch);
 			return new MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST);
 		});
-		sender.sendNow();
+		sender.syncNow();
 		awaitEmptyQueue();
 		assertEquals(submitted, server.stored);
 		assertEquals(2, server.batches.size());
@@ -487,12 +652,12 @@ public class EventSenderTest
 		int port = server.server.getPort();
 		startSender();
 		List<String> submitted = new ArrayList<>(submit(sender, 30));
-		sender.sendNow();
+		sender.syncNow();
 		awaitEmptyQueue();
 
 		server.stop();
 		submitted.addAll(submit(sender, 700));
-		sender.sendNow();
+		sender.syncNow();
 		await("retrying while down", s -> s.getState() == SenderStatus.State.RETRYING);
 		submitted.addAll(submit(sender, 20)); // still collecting while the server is away
 
@@ -516,16 +681,16 @@ public class EventSenderTest
 		server.contractVersion = "1.16.0";
 		startSender();
 		List<String> submitted = submit(sender, 60);
-		sender.sendNow();
+		sender.syncNow();
 		SenderStatus held = await("held", s -> s.getState() == SenderStatus.State.HELD);
 		assertEquals("1.16.0", held.getServerContract());
 		assertEquals(60, held.getQueueSize());
 		assertEquals(0, held.getRejectedCount());
 		assertEquals(0, server.batches.size());
 
-		// The server is updated; "Send now" checks again.
+		// The server is updated; "Sync now" checks again.
 		server.contractVersion = Contract.REQUIRED_VERSION;
-		sender.sendNow();
+		sender.syncNow();
 		awaitEmptyQueue();
 		assertEquals(submitted, server.stored);
 	}
@@ -536,7 +701,7 @@ public class EventSenderTest
 		server.verifyOverride = new MockResponse().setResponseCode(503);
 		startSender();
 		submit(sender, 1);
-		sender.sendNow();
+		sender.syncNow();
 		await("retrying", s -> s.getState() == SenderStatus.State.RETRYING);
 		server.verifyOverride = null;
 		awaitEmptyQueue();
@@ -550,20 +715,26 @@ public class EventSenderTest
 	{
 		settings = new SenderSettings(false, server.url(), FakeIngestServer.KEY);
 		startSender();
-		submit(sender, EventSender.SEND_THRESHOLD + 1);
-		sender.sendNow();
+		submit(sender, 51);
+		sender.syncNow();
 		sender.flush().get();
 		assertEquals(SenderStatus.State.OFF, sender.getStatus().getState());
+		assertNull(sender.getStatus().getNextSyncAt());
 
 		sender.updateSettings(new SenderSettings(true, "", FakeIngestServer.KEY));
-		sender.sendNow();
+		sender.syncNow();
 		sender.flush().get();
 		assertEquals(SenderStatus.State.NOT_CONFIGURED, sender.getStatus().getState());
 		assertEquals(0, server.verifyCalls);
 		assertEquals(0, server.batches.size());
-		assertEquals(EventSender.SEND_THRESHOLD + 1, sender.getStatus().getQueueSize());
+		assertEquals(51, sender.getStatus().getQueueSize());
 
+		// Turning it on only checks the connection; the next trigger sends.
 		sender.updateSettings(new SenderSettings(true, server.url(), FakeIngestServer.KEY));
+		await("checked", s -> server.verifyCalls == 1 && !s.getConnection().isChecking());
+		assertNoBatchFor(200);
+		assertEquals(0, server.batches.size());
+		sender.syncNow();
 		awaitEmptyQueue();
 	}
 
@@ -577,6 +748,7 @@ public class EventSenderTest
 		sender.shutdown();
 
 		sender = newSender(new SenderSettings(true, server.url(), FakeIngestServer.KEY));
+		sender.syncNow();
 		awaitEmptyQueue();
 		assertEquals(submitted, server.stored);
 	}
@@ -588,7 +760,7 @@ public class EventSenderTest
 		// The server takes the request and never answers.
 		server.script.add(batch -> new MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE));
 		submit(sender, 2);
-		sender.sendNow();
+		sender.syncNow();
 		await("sending", s -> s.getState() == SenderStatus.State.SENDING);
 
 		submit(sender, 100);
@@ -615,10 +787,10 @@ public class EventSenderTest
 			server.script.add(batch -> new MockResponse().setResponseCode(503));
 			server.script.add(batch -> FakeIngestServer.json(400, "{\"error\":{\"message\":\"bad\"}}"));
 			server.script.add(batch -> new MockResponse().setResponseCode(401));
-			sender.sendNow();
+			sender.syncNow();
 			await("error log", s -> s.getRejectedCount() == 3);
 			submit(sender, 1);
-			sender.sendNow();
+			sender.syncNow();
 			await("stopped", s -> s.getState() == SenderStatus.State.STOPPED);
 		}
 		finally
@@ -643,7 +815,7 @@ public class EventSenderTest
 		EventSender s = new EventSender(executor, new EventQueue(Filepath.Unchecked.getRooted(queueDir()),
 			RuneLiteAPI.GSON, Clock.systemUTC()), json, new IngestClient(http, RuneLiteAPI.GSON),
 			new VerifyClient(http, RuneLiteAPI.GSON), new Backoff(Duration.ofMillis(1), Duration.ofMillis(1),
-			new Random()), Clock.systemUTC(), Duration.ofHours(1), status -> {});
+			new Random()), Clock.systemUTC(), TIMING, status -> {});
 		assertTrue(s.flush().isDone());
 		s.submit(Event.create(ids, 1L, Instant.now(), sessionId, Kc.builder().boss("x").killCount(1).build()));
 		assertFalse(Files.exists(queueDir().resolve(EventQueue.PENDING_FILE)));

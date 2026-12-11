@@ -36,7 +36,7 @@ public class SenderStatus
 	}
 
 	public static final SenderStatus STARTING_STATUS = new SenderStatus(State.STARTING, 0, 0, null, 0, null,
-		null, null, null, null, ConnectionStatus.NONE);
+		null, null, null, null, null, null, ConnectionStatus.NONE);
 
 	State state;
 	int queueSize;
@@ -45,6 +45,12 @@ public class SenderStatus
 	Instant lastSentAt;
 	/** Events the server confirmed in the last successful request. */
 	int lastSentCount;
+	/** When the last sync finished successfully (this run of the plugin), or null. */
+	@Nullable
+	Instant lastSyncAt;
+	/** When the timer syncs next; null while sending is off, not configured or stopped. */
+	@Nullable
+	Instant nextSyncAt;
 	/** When the next attempt is due ({@link State#RETRYING}). */
 	@Nullable
 	Instant retryAt;

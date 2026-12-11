@@ -49,7 +49,7 @@ public class FiresidePanelLayoutTest
 			List<String> warnings = new ArrayList<>();
 			warnings.add(StatusView.INSECURE_WARNING);
 			warnings.add("Your computer's clock is 2 min 0 s ahead of the server's. Turn on automatic time sync "
-				+ "(NTP) on both machines, or sessions may be closed too early.");
+				+ "(NTP) on both machines, or your sessions and events show at the wrong time on the dashboard.");
 			warnings.add("The server is too old (contract 1.12.0, this plugin needs 1.13.0). Update the server. "
 				+ "Events are kept and not sent until then.");
 			StatusView connected = StatusView.forTest(StatusView.Level.WARNING, "Connected with warnings",
@@ -58,7 +58,8 @@ public class FiresidePanelLayoutTest
 			panel.render(connected, "http://192.168.100.200:3100/some/long/prefix", true, response,
 				"12 s ago", false, true);
 			panel.renderQueue(QueueView.compute(new SenderStatus(SenderStatus.State.STOPPED, 123_456, 1_234,
-				Instant.parse("2026-11-13T18:00:00Z"), 500, null, "ignored",
+				Instant.parse("2026-11-13T18:00:00Z"), 500, Instant.parse("2026-11-13T18:00:00Z"),
+				Instant.parse("2026-11-13T19:00:00Z"), null, "ignored",
 				SenderStatus.StopReason.NOT_FOUND, null,
 				"Can't write the event queue (FileSystemException: /home/someone/.runelite/plugin-data/fireside/"
 					+ "queue/pending.jsonl: No space left on device).", ConnectionStatus.NONE),

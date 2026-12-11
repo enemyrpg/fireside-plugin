@@ -26,7 +26,8 @@ import net.runelite.client.ui.PluginPanel;
 
 /**
  * Side panel: connection status, versions, "Test connection" and
- * "Open dashboard", and the event queue with "Send now" and the queue folder path.
+ * "Open dashboard", and the event queue with "Sync now", the next sync and the
+ * queue folder path.
  * <p>
  * All methods must be called on the Swing event dispatch thread.
  */
@@ -50,7 +51,7 @@ public class FiresidePanel extends PluginPanel
 	private final JLabel keyValue = valueLabel();
 	private final JLabel serverVersionValue = valueLabel();
 	private final JLabel serverContractValue = valueLabel();
-	private final JLabel lastContactValue = valueLabel();
+	private final JLabel lastSyncValue = valueLabel();
 
 	private final JButton testButton = new JButton("Test connection");
 	private final JButton dashboardButton = new JButton("Open dashboard");
@@ -58,17 +59,18 @@ public class FiresidePanel extends PluginPanel
 	private final JLabel queueTitle = new JLabel();
 	private final WrappedText queueMessage = new WrappedText(TEXT_WIDTH);
 	private final JLabel waitingValue = valueLabel();
+	private final JLabel nextSyncValue = valueLabel();
 	private final JLabel lastSentValue = valueLabel();
 	private final JLabel rejectedValue = valueLabel();
 	private final JPanel rejectedRow;
 	private final JPanel queueWarningsPanel = new JPanel();
-	private final JButton sendNowButton = new JButton("Send now");
+	private final JButton syncNowButton = new JButton("Sync now");
 
 	/**
 	 * @param queueFolder full path of the queue folder, shown as selectable text. RuneLite has no
 	 *                    approved API for opening a local folder, so the user copies the path.
 	 */
-	public FiresidePanel(Runnable onTestConnection, Runnable onOpenDashboard, Runnable onSendNow,
+	public FiresidePanel(Runnable onTestConnection, Runnable onOpenDashboard, Runnable onSyncNow,
 		String queueFolder)
 	{
 		setLayout(new BorderLayout());
@@ -119,7 +121,7 @@ public class FiresidePanel extends PluginPanel
 		details.add(row("Server version", serverVersionValue));
 		details.add(row("Server contract", serverContractValue));
 		details.add(row("Plugin needs", valueLabel(Contract.REQUIRED_VERSION)));
-		details.add(row("Last contact", lastContactValue));
+		details.add(row("Last sync", lastSyncValue));
 		content.add(left(details));
 		content.add(Box.createVerticalStrut(8));
 
@@ -137,6 +139,7 @@ public class FiresidePanel extends PluginPanel
 		queue.add(left(queueMessage));
 		queue.add(Box.createVerticalStrut(4));
 		queue.add(row("Waiting", waitingValue));
+		queue.add(row("Next sync", nextSyncValue));
 		queue.add(row("Last sent", lastSentValue));
 		rejectedValue.setForeground(WARNING_COLOR);
 		rejectedRow = row("Rejected", rejectedValue);
@@ -147,9 +150,9 @@ public class FiresidePanel extends PluginPanel
 		queue.add(Box.createVerticalStrut(8));
 		JPanel queueButtons = new JPanel(new GridLayout(1, 1));
 		queueButtons.setOpaque(false);
-		sendNowButton.setFocusPainted(false);
-		sendNowButton.addActionListener(e -> onSendNow.run());
-		queueButtons.add(sendNowButton);
+		syncNowButton.setFocusPainted(false);
+		syncNowButton.addActionListener(e -> onSyncNow.run());
+		queueButtons.add(syncNowButton);
 		queueButtons.setMaximumSize(new Dimension(Integer.MAX_VALUE, queueButtons.getPreferredSize().height));
 		queue.add(left(queueButtons));
 		queue.add(Box.createVerticalStrut(8));
@@ -172,13 +175,13 @@ public class FiresidePanel extends PluginPanel
 	 *
 	 * @param serverUrl          the configured URL as typed, or null if not set
 	 * @param response           details from the last successful {@code verify}, if any
-	 * @param lastContact        "12 s ago", or "–"
+	 * @param lastSync           "12 min ago", or "–"
 	 * @param dashboardAvailable true when the URL is valid
 	 */
 	public void render(StatusView view, @Nullable String serverUrl, boolean sendingEnabled,
-		@Nullable VerifyResponse response, String lastContact, boolean testing, boolean dashboardAvailable)
+		@Nullable VerifyResponse response, String lastSync, boolean testing, boolean dashboardAvailable)
 	{
-		updateTimeText(view, lastContact);
+		updateTimeText(view, lastSync);
 
 		showWarnings(warningsPanel, view.getWarnings());
 
@@ -197,10 +200,10 @@ public class FiresidePanel extends PluginPanel
 	}
 
 	/**
-	 * Every second: only the status line and "Last contact", and only what
+	 * Every second: only the status line and "Last sync", and only what
 	 * changed. Never rebuilds the panel.
 	 */
-	public void updateTimeText(StatusView view, String lastContact)
+	public void updateTimeText(StatusView view, String lastSync)
 	{
 		boolean changed = false;
 		if (!Objects.equals(statusTitle.getText(), view.getTitle()))
@@ -218,9 +221,9 @@ public class FiresidePanel extends PluginPanel
 			statusMessage.setText(view.getMessage());
 			changed = true;
 		}
-		if (!Objects.equals(lastContactValue.getText(), lastContact))
+		if (!Objects.equals(lastSyncValue.getText(), lastSync))
 		{
-			lastContactValue.setText(lastContact);
+			lastSyncValue.setText(lastSync);
 		}
 		if (changed)
 		{
@@ -236,12 +239,13 @@ public class FiresidePanel extends PluginPanel
 		queueTitle.setForeground(color(view.getLevel()));
 		queueMessage.setText(view.getMessage());
 		waitingValue.setText(view.getWaiting());
+		nextSyncValue.setText(view.getNextSync());
 		lastSentValue.setText(view.getLastSent());
 		rejectedRow.setVisible(view.getRejected() != null);
 		rejectedValue.setText(view.getRejected() != null ? view.getRejected() : "");
 		showWarnings(queueWarningsPanel, view.getWarnings());
-		sendNowButton.setEnabled(view.isSendNowEnabled());
-		sendNowButton.setToolTipText(view.getSendNowTooltip());
+		syncNowButton.setEnabled(view.isSyncNowEnabled());
+		syncNowButton.setToolTipText(view.getSyncNowTooltip());
 
 		revalidate();
 		repaint();

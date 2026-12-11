@@ -102,7 +102,8 @@ public class EventSenderWithIconsTest
 		sender = new EventSender(senderExecutor, queue, new EventJson(RuneLiteAPI.GSON),
 			new IngestClient(http, RuneLiteAPI.GSON), new VerifyClient(http, RuneLiteAPI.GSON),
 			new Backoff(Duration.ofMillis(40), Duration.ofMillis(200), new Random(1)), Clock.systemUTC(),
-			Duration.ofHours(1), s ->
+			new EventSender.Timing(Duration.ofHours(1), Duration.ofMillis(50), Duration.ofMillis(100),
+				Duration.ofHours(1)), s ->
 			{
 				synchronized (states)
 				{
@@ -130,6 +131,7 @@ public class EventSenderWithIconsTest
 				Duration.ofSeconds(5)));
 		icons.updateSettings(settings, true);
 		sender.setContractListener(icons::onServerContract);
+		sender.setSyncListener(icons::onSynced);
 		sender.start(settings);
 		EventSender s = sender;
 		IconUploader i = icons;
@@ -190,18 +192,32 @@ public class EventSenderWithIconsTest
 	}
 
 	@Test
+	public void iconsGoOnlyRightAfterASync() throws Exception
+	{
+		server.iconStatus = 500;
+		start();
+		submitLoot(2);
+		// Longer than the icon collect delay: still nothing before a sync.
+		statuses.poll(300, TimeUnit.MILLISECONDS);
+		assertTrue(server.iconCalls.toString(), server.iconCalls.isEmpty());
+
+		sender.syncNow();
+		await("an icon request after the sync", () -> !server.iconCalls.isEmpty());
+	}
+
+	@Test
 	public void iconEndpointsAnswering404DoNotAffectEvents() throws Exception
 	{
 		server.iconStatus = 404;
 		start();
 		List<String> submitted = submitLoot(3);
-		sender.sendNow();
+		sender.syncNow();
 		await("an icon request", () -> !server.iconCalls.isEmpty());
 		assertEventsUnaffected(submitted);
 
 		// More events after icons turned themselves off.
 		List<String> more = submitLoot(2);
-		sender.sendNow();
+		sender.syncNow();
 		assertEventsUnaffected(more);
 		assertEquals("no icon retries after a 404", 1, server.iconCalls.size());
 	}
@@ -212,13 +228,17 @@ public class EventSenderWithIconsTest
 		server.iconStatus = 500;
 		start();
 		List<String> submitted = submitLoot(3);
-		sender.sendNow();
-		await("icon retries", () -> server.iconCalls.size() >= 3);
+		sender.syncNow();
+		await("an icon request", () -> !server.iconCalls.isEmpty());
 		assertEventsUnaffected(submitted);
+		// The failed icons wait for the next sync.
+		statuses.poll(300, TimeUnit.MILLISECONDS);
+		assertEquals(1, server.iconCalls.size());
 
 		List<String> more = submitLoot(2);
-		sender.sendNow();
+		sender.syncNow();
 		assertEventsUnaffected(more);
+		await("icons tried again after the sync", () -> server.iconCalls.size() >= 2);
 		assertTrue(server.batches.size() >= 2);
 	}
 
@@ -250,16 +270,17 @@ public class EventSenderWithIconsTest
 		server.iconStatus = 500;
 		start();
 		List<String> submitted = submitLoot(3);
-		sender.sendNow();
+		sender.syncNow();
 		await("the server's contract", () -> sender.getStatus().getState() == SenderStatus.State.IDLE
 			&& sender.getStatus().getQueueSize() == 0);
+		await("the icons of the sync", () -> !server.iconCalls.isEmpty());
 		icons.importAll(fullCatalog());
-		await("import retries", () -> server.iconCalls.size() >= 3);
 		assertEventsUnaffected(submitted);
 
-		// Events queued while the import keeps trying.
+		// The import waits for the next sync, and keeps failing then.
 		List<String> more = submitLoot(5);
-		sender.sendNow();
+		sender.syncNow();
+		await("import tried after the sync", () -> server.iconCalls.size() >= 2);
 		assertEventsUnaffected(more);
 	}
 
@@ -269,7 +290,7 @@ public class EventSenderWithIconsTest
 		server.contractVersion = "1.43.0";
 		start();
 		List<String> submitted = submitLoot(3);
-		sender.sendNow();
+		sender.syncNow();
 		await("held", () -> sender.getStatus().getState() == SenderStatus.State.HELD);
 		statuses.poll(300, TimeUnit.MILLISECONDS);
 		icons.importAll(fullCatalog());
@@ -281,7 +302,7 @@ public class EventSenderWithIconsTest
 
 		// The server is upgraded: "Sync now" checks again and the held events go.
 		server.contractVersion = Contract.REQUIRED_VERSION;
-		sender.sendNow();
+		sender.syncNow();
 		await("all events stored", () -> new HashSet<>(server.stored).containsAll(submitted));
 		await("empty queue", () -> sender.getStatus().getQueueSize() == 0);
 		assertEquals(0, sender.getStatus().getRejectedCount());

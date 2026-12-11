@@ -2,6 +2,7 @@ package com.fireside.send;
 
 import com.fireside.event.Event;
 import com.fireside.event.EventJson;
+import com.fireside.event.EventType;
 import com.fireside.net.IngestClient;
 import com.fireside.net.IngestResponse;
 import com.fireside.net.IngestResult;
@@ -32,6 +33,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import javax.annotation.Nullable;
+import lombok.Value;
 import lombok.extern.slf4j.Slf4j;
 import okhttp3.Call;
 
@@ -44,10 +46,27 @@ import okhttp3.Call;
  * and its callback posts the result back to the executor. So disk writes never
  * wait for the network, and at most one request (verify or batch) is in flight.
  * <p>
- * <b>When it sends:</b> every {@link #SEND_INTERVAL}, when the queue reaches
- * {@link #SEND_THRESHOLD}, at logout, and on "Send now". Batches hold at most
- * {@link #MAX_BATCH_EVENTS} events and {@link #MAX_BATCH_BYTES} bytes. After a
- * successful batch, the events that were already queued behind it go at once.
+ * <b>When it sends.</b> Events are only sent in a <i>sync</i>, and a sync only
+ * starts on one of these triggers:
+ * <ul>
+ * <li>Login ({@link #onLogin}): one sync after {@code verify}, started when the
+ * login's {@code session.start} is queued, so it and anything left in the queue
+ * go right away. The login is forgotten (no sync) at logout, when the sender
+ * stops or sending is turned off, and if no {@code session.start} comes within
+ * {@link Timing#getLoginSyncTimeout()}.</li>
+ * <li>Logout ({@link #onLogout}).</li>
+ * <li>"Sync now" ({@link #syncNow}).</li>
+ * <li>A raid purple at raid end ({@link #syncSoon}): the whole queue, shortly after.</li>
+ * <li>A timer: {@link #SYNC_INTERVAL} after the last successful sync (or after
+ * start). With an empty queue it just starts again.</li>
+ * </ul>
+ * Nothing else sends: not the size of the queue, and not a change of settings
+ * (that only checks the connection). A sync sends the whole queue in batches of
+ * at most {@link #MAX_BATCH_EVENTS} events and {@link #MAX_BATCH_BYTES} bytes,
+ * one after another. It is successful when the last batch is confirmed; then
+ * the timer starts again and the sync listener runs (icon uploads). A sync that
+ * fails stays pending: it is retried after the backoff, after a stop is fixed,
+ * or when a held server is new enough.
  * <p>
  * <b>Statuses</b> (the {@code POST /ingest} statuses in fireside's {@code docs/api.md}):
  * <ul>
@@ -63,30 +82,52 @@ import okhttp3.Call;
  * </ul>
  * Before the first batch, the server's contract version is checked with
  * {@code verify}. If it is too old, the queue is held (not sent, not moved to
- * the error log) and checked again every {@link #HELD_RECHECK}.
+ * the error log) and, while a sync is pending, checked again every
+ * {@link #HELD_RECHECK}.
  * <p>
  * <b>Connection status.</b> Every answer from the server updates a
  * {@link ConnectionStatus} ({@link SenderStatus#getConnection()}), and
- * {@code verify} also runs on its own, even with an empty queue: at start-up,
- * {@link #CHECK_DEBOUNCE} after the URL, key or "Send data" changes, at login
- * ({@link #onLogin}) and on "Test connection" ({@link #testConnection}). A
- * temporary failure is retried with the same backoff as events, so while the
+ * {@code verify} also runs on its own, without sending: at start-up,
+ * {@link Timing#getCheckDebounce()} after the URL, key or "Send data" changes,
+ * at login ({@link #onLogin}) and on "Test connection" ({@link #testConnection}).
+ * A temporary failure is retried with the same backoff as events, so while the
  * server is down it is checked at least every 5 minutes. After 401, 404 or a
  * redirect nothing is checked until the config changes or "Test connection"
- * succeeds. There is no polling while connected: the batches sent during
- * play confirm the connection.
+ * succeeds. There is no polling while connected: the syncs confirm the
+ * connection.
  */
 @Slf4j
 public class EventSender
 {
-	public static final Duration SEND_INTERVAL = Duration.ofSeconds(30);
-	public static final int SEND_THRESHOLD = 50;
+	/** The longest time between two syncs: counted from the last successful one. */
+	public static final Duration SYNC_INTERVAL = Duration.ofMinutes(60);
+	/** From a raid purple to its sync, so several purples of one raid go together. */
+	public static final Duration SYNC_SOON_DELAY = Duration.ofSeconds(5);
+	/** How long a login waits for its {@code session.start} before it is forgotten without a sync. */
+	public static final Duration LOGIN_SYNC_TIMEOUT = Duration.ofSeconds(60);
 	public static final int MAX_BATCH_EVENTS = 500;
 	/** Under the server's 1 MiB body limit, with room to spare. */
 	public static final long MAX_BATCH_BYTES = 1_000_000;
 	public static final Duration HELD_RECHECK = Duration.ofMinutes(5);
 	/** From the last change of URL, key or "Send data" to the automatic {@code verify}. */
 	public static final Duration CHECK_DEBOUNCE = Duration.ofSeconds(2);
+
+	/** The sender's delays, so tests can make them short. */
+	@Value
+	public static class Timing
+	{
+		public static final Timing DEFAULT = new Timing(SYNC_INTERVAL, CHECK_DEBOUNCE, SYNC_SOON_DELAY,
+			LOGIN_SYNC_TIMEOUT);
+
+		/** The timer: the longest time between two syncs. */
+		Duration syncInterval;
+		/** Wait after a config change before the {@code verify}. */
+		Duration checkDebounce;
+		/** From {@link EventSender#syncSoon} to its sync. */
+		Duration syncSoonDelay;
+		/** How long {@link EventSender#onLogin} waits for {@code session.start}. */
+		Duration loginSyncTimeout;
+	}
 
 	private enum Contract
 	{
@@ -102,13 +143,16 @@ public class EventSender
 	private final VerifyClient verifier;
 	private final Backoff backoff;
 	private final Clock clock;
-	private final Duration sendInterval;
-	private final Duration checkDebounce;
+	private final Timing timing;
 	private final Consumer<SenderStatus> listener;
 
 	private volatile SenderStatus status = SenderStatus.STARTING_STATUS;
 	/** Told the server's contract version after each verify, and null when the connection changes. */
 	private volatile Consumer<SemVer> contractListener = version ->
+	{
+	};
+	/** Runs after every successful sync that sent events. */
+	private volatile Runnable syncListener = () ->
 	{
 	};
 
@@ -159,7 +203,25 @@ public class EventSender
 	@Nullable
 	private ScheduledFuture<?> retryFuture;
 	@Nullable
-	private ScheduledFuture<?> tickFuture;
+	private ScheduledFuture<?> heldFuture;
+
+	/** A trigger came and its sync has not finished: batches may be sent. */
+	private boolean syncWanted;
+	/** A trigger came while a batch was in flight: events queued since then go in this sync too. */
+	private boolean syncAgain;
+	/** A login waits for its {@code session.start} to sync. */
+	private boolean loginSyncArmed;
+	@Nullable
+	private ScheduledFuture<?> loginTimeoutFuture;
+	@Nullable
+	private ScheduledFuture<?> soonFuture;
+	@Nullable
+	private Instant lastSyncAt;
+	/** When the timer syncs next. */
+	@Nullable
+	private Instant nextSyncAt;
+	@Nullable
+	private ScheduledFuture<?> syncFuture;
 
 	/** Lowered after a 413 (e.g. a proxy with a smaller limit), until the connection changes. */
 	private int batchEventLimit = MAX_BATCH_EVENTS;
@@ -172,18 +234,7 @@ public class EventSender
 	 * @param listener gets a new status after every change, on the executor
 	 */
 	public EventSender(ScheduledExecutorService executor, EventQueue queue, EventJson json, IngestClient ingest,
-		VerifyClient verifier, Backoff backoff, Clock clock, Duration sendInterval, Consumer<SenderStatus> listener)
-	{
-		this(executor, queue, json, ingest, verifier, backoff, clock, sendInterval, CHECK_DEBOUNCE, listener);
-	}
-
-	/**
-	 * @param checkDebounce wait after a config change before the {@code verify}
-	 * @param listener      gets a new status after every change, on the executor
-	 */
-	public EventSender(ScheduledExecutorService executor, EventQueue queue, EventJson json, IngestClient ingest,
-		VerifyClient verifier, Backoff backoff, Clock clock, Duration sendInterval, Duration checkDebounce,
-		Consumer<SenderStatus> listener)
+		VerifyClient verifier, Backoff backoff, Clock clock, Timing timing, Consumer<SenderStatus> listener)
 	{
 		this.executor = executor;
 		this.queue = queue;
@@ -192,8 +243,7 @@ public class EventSender
 		this.verifier = verifier;
 		this.backoff = backoff;
 		this.clock = clock;
-		this.sendInterval = sendInterval;
-		this.checkDebounce = checkDebounce;
+		this.timing = timing;
 		this.listener = listener;
 	}
 
@@ -210,7 +260,16 @@ public class EventSender
 		contractListener = listener;
 	}
 
-	/** Opens the queue and starts the send timer. */
+	/**
+	 * Runs on the executor after every successful sync that sent events. Must
+	 * not block. Set it before {@link #start}. Used by the icon uploader.
+	 */
+	public void setSyncListener(Runnable listener)
+	{
+		syncListener = listener;
+	}
+
+	/** Opens the queue, checks the connection (without sending) and starts the sync timer. */
 	public void start(SenderSettings initial)
 	{
 		post(() ->
@@ -218,9 +277,7 @@ public class EventSender
 			settings = initial;
 			checkWanted = true;
 			openQueue();
-			long interval = sendInterval.toMillis();
-			tickFuture = executor.scheduleWithFixedDelay(() -> safely(() -> trySend(false)), interval, interval,
-				TimeUnit.MILLISECONDS);
+			armTimer(clock.instant().plus(timing.getSyncInterval()));
 			trySend(false);
 			publish();
 		});
@@ -248,21 +305,23 @@ public class EventSender
 			}
 			unsaved.add(line);
 			persist();
-			if (queueOpen && queue.size() >= SEND_THRESHOLD)
+			if (loginSyncArmed && event.getType() == EventType.SESSION_START)
 			{
-				trySend(false);
+				// The login's session.start is queued: send it and anything left right away.
+				disarmLogin();
+				requestSync(false);
 			}
 			publish();
 		});
 	}
 
-	/** "Send now": skips a backoff wait and checks a held server again. */
-	public void sendNow()
+	/** "Sync now": a sync that skips a backoff wait and checks a held server again. */
+	public void syncNow()
 	{
 		post(() ->
 		{
 			clearRetry();
-			trySend(true);
+			requestSync(true);
 			publish();
 		});
 	}
@@ -270,7 +329,33 @@ public class EventSender
 	/** At logout. Queue {@code session.end} and the last snapshot before calling this. */
 	public void onLogout()
 	{
-		post(() -> trySend(false));
+		post(() ->
+		{
+			disarmLogin();
+			requestSync(false);
+			publish();
+		});
+	}
+
+	/**
+	 * A sync of the whole queue {@link Timing#getSyncSoonDelay()} from now (a
+	 * raid purple at raid end). More calls before then give the same sync.
+	 */
+	public void syncSoon()
+	{
+		post(() ->
+		{
+			if (closed || soonFuture != null)
+			{
+				return;
+			}
+			soonFuture = executor.schedule(() -> safely(() ->
+			{
+				soonFuture = null;
+				requestSync(false);
+				publish();
+			}), timing.getSyncSoonDelay().toMillis(), TimeUnit.MILLISECONDS);
+		});
 	}
 
 	/**
@@ -302,16 +387,28 @@ public class EventSender
 		});
 	}
 
-	/** At login: checks the connection once (not on world hops or region loads; the caller filters those). */
+	/**
+	 * At login (not on world hops or region loads; the caller filters those):
+	 * checks the connection once, and syncs when the login's
+	 * {@code session.start} is queued. Without one within
+	 * {@link Timing#getLoginSyncTimeout()} the login is forgotten without a sync.
+	 */
 	public void onLogin()
 	{
 		post(() ->
 		{
-			if (checkWanted || (busy && verifying))
+			if (closed)
 			{
 				return;
 			}
-			checkWanted = true;
+			if (!checkWanted && !(busy && verifying))
+			{
+				checkWanted = true;
+			}
+			if (settings.isEnabled() && settings.isConfigured())
+			{
+				armLogin();
+			}
 			trySend(false);
 			publish();
 		});
@@ -369,8 +466,13 @@ public class EventSender
 		{
 			persist();
 			closed = true;
-			cancel(tickFuture);
-			tickFuture = null;
+			disarmLogin();
+			cancel(syncFuture);
+			syncFuture = null;
+			cancel(soonFuture);
+			soonFuture = null;
+			cancel(heldFuture);
+			heldFuture = null;
 			cancel(debounceFuture);
 			debounceFuture = null;
 			clearRetry();
@@ -448,18 +550,26 @@ public class EventSender
 			batchEventLimit = MAX_BATCH_EVENTS;
 			connection.reset();
 		}
+		if (!newSettings.isEnabled() || !newSettings.isConfigured())
+		{
+			// Nothing is sent now, and a login or trigger from before does not sync later.
+			disarmLogin();
+			syncWanted = false;
+		}
 		if (connectionChanged || (newSettings.isEnabled() && !old.isEnabled()))
 		{
 			checkWanted = true;
 			debounceCheck();
 		}
+		// Only checks the connection; a change of settings never starts a sync.
 		trySend(false);
 		publish();
 	}
 
-	/** Holds checks and sending for {@link #checkDebounce}; every new change starts the wait again. */
+	/** Holds checks and sending for the check debounce; every new change starts the wait again. */
 	private void debounceCheck()
 	{
+		Duration checkDebounce = timing.getCheckDebounce();
 		checkNotBefore = clock.instant().plus(checkDebounce);
 		cancel(debounceFuture);
 		debounceFuture = executor.schedule(() -> safely(() ->
@@ -500,22 +610,29 @@ public class EventSender
 		{
 			return;
 		}
-		if (checkWanted && (contract != Contract.OK || queue.size() == 0))
+		if (checkWanted && (contract != Contract.OK || !syncWanted || queue.size() == 0))
 		{
-			// With a known contract and events to send, the batch checks the connection just as well.
+			// With a known contract and a sync to send, the batch checks the connection just as well.
 			startVerify(false);
 			return;
 		}
 		if (contract == Contract.TOO_OLD)
 		{
-			if (manual || heldRecheckAt == null || !now.isBefore(heldRecheckAt))
+			// Held: checked again only while a sync waits for the server to be updated.
+			if (syncWanted && (manual || heldRecheckAt == null || !now.isBefore(heldRecheckAt)))
 			{
 				startVerify(false);
 			}
 			return;
 		}
+		if (!syncWanted)
+		{
+			return;
+		}
 		if (queue.size() == 0)
 		{
+			// Nothing to send: done without a request (not a successful sync, so no icons).
+			syncWanted = false;
 			return;
 		}
 		if (contract == Contract.UNKNOWN)
@@ -634,9 +751,17 @@ public class EventSender
 		serverContract = result.getResponse().getContractVersion().toString();
 		notifyContract(result.getResponse().getContractVersion());
 		heldRecheckAt = clock.instant().plus(HELD_RECHECK);
+		cancel(heldFuture);
+		heldFuture = null;
 		if (contract == Contract.TOO_OLD)
 		{
 			log.debug("Server contract {} is too old; holding the queue", serverContract);
+			heldFuture = executor.schedule(() -> safely(() ->
+			{
+				heldFuture = null;
+				trySend(false);
+				publish();
+			}), HELD_RECHECK.toMillis(), TimeUnit.MILLISECONDS);
 		}
 	}
 
@@ -660,6 +785,7 @@ public class EventSender
 		int backlog = queue.size() - batch.size();
 		int gen = generation;
 		busy = true;
+		syncAgain = false;
 		publish();
 		try
 		{
@@ -707,10 +833,14 @@ public class EventSender
 				{
 					backoff.reset();
 					clearRetry();
-					// Also when the threshold was reached while the request was in flight.
-					if (backlog > 0 || queue.size() >= SEND_THRESHOLD)
+					if (backlog > 0 || (syncAgain && queue.size() > 0))
 					{
+						// The rest of the queue goes right after, in the same sync.
 						trySend(false);
+					}
+					else
+					{
+						syncDone();
 					}
 				}
 				else
@@ -744,6 +874,8 @@ public class EventSender
 				toErrorLog(batch, 400, result.getMessage());
 				backoff.reset();
 				clearRetry();
+				// The rest of the queue still goes in this sync.
+				trySend(false);
 				break;
 			case UNAUTHORIZED:
 				stop(SenderStatus.StopReason.UNAUTHORIZED, result.getMessage());
@@ -858,6 +990,86 @@ public class EventSender
 		}
 	}
 
+	/** A trigger: sends the whole queue (after {@code verify} if needed). Ignored while sending is off. */
+	private void requestSync(boolean manual)
+	{
+		if (closed || !settings.isEnabled() || !settings.isConfigured())
+		{
+			return;
+		}
+		syncWanted = true;
+		if (busy && !verifying)
+		{
+			syncAgain = true;
+		}
+		trySend(manual);
+	}
+
+	/** The last batch of a sync was confirmed. */
+	private void syncDone()
+	{
+		syncWanted = false;
+		lastSyncAt = clock.instant();
+		armTimer(lastSyncAt.plus(timing.getSyncInterval()));
+		try
+		{
+			syncListener.run();
+		}
+		catch (RuntimeException e)
+		{
+			// Icons must never get in the way of events.
+			log.warn("Sync listener failed", e);
+		}
+	}
+
+	/** The timer syncs at {@code at}. */
+	private void armTimer(Instant at)
+	{
+		nextSyncAt = at;
+		cancel(syncFuture);
+		long delay = Math.max(0, Duration.between(clock.instant(), at).toMillis());
+		syncFuture = executor.schedule(() -> safely(() ->
+		{
+			syncFuture = null;
+			onTimer();
+			publish();
+		}), delay, TimeUnit.MILLISECONDS);
+	}
+
+	private void onTimer()
+	{
+		if (!queueOpen || queue.size() == 0 || !settings.isEnabled() || !settings.isConfigured())
+		{
+			// Nothing to send now: start the wait again, without a request.
+			armTimer(clock.instant().plus(timing.getSyncInterval()));
+			return;
+		}
+		// A successful sync starts the timer again; until then a failed one is retried with the backoff.
+		requestSync(false);
+	}
+
+	private void armLogin()
+	{
+		loginSyncArmed = true;
+		cancel(loginTimeoutFuture);
+		loginTimeoutFuture = executor.schedule(() -> safely(() ->
+		{
+			loginTimeoutFuture = null;
+			if (loginSyncArmed)
+			{
+				log.debug("No session start after login; no login sync");
+				loginSyncArmed = false;
+			}
+		}), timing.getLoginSyncTimeout().toMillis(), TimeUnit.MILLISECONDS);
+	}
+
+	private void disarmLogin()
+	{
+		loginSyncArmed = false;
+		cancel(loginTimeoutFuture);
+		loginTimeoutFuture = null;
+	}
+
 	private void stop(SenderStatus.StopReason reason, String detail)
 	{
 		log.debug("Sending stopped: {}", reason);
@@ -950,8 +1162,10 @@ public class EventSender
 		}
 		String detail = state == SenderStatus.State.STOPPED ? stopDetail
 			: state == SenderStatus.State.RETRYING ? retryDetail : null;
+		boolean syncing = settings.isEnabled() && settings.isConfigured();
 		SenderStatus next = new SenderStatus(state, queueOpen ? queue.size() + unsaved.size() : unsaved.size(),
-			queueOpen ? queue.rejectedCount() : 0, lastSentAt, lastSentCount,
+			queueOpen ? queue.rejectedCount() : 0, lastSentAt, lastSentCount, lastSyncAt,
+			syncing && queueOpen && stopReason == null ? nextSyncAt : null,
 			state == SenderStatus.State.RETRYING ? retryAt : null, detail,
 			state == SenderStatus.State.STOPPED ? stopReason : null,
 			contract == Contract.TOO_OLD ? serverContract : null, storageError,

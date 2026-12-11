@@ -23,6 +23,9 @@ public class QueueView
 	/** Above this many waiting events the panel warns (03, "Plugin: kø og sending"). */
 	public static final int LARGE_QUEUE = 10_000;
 
+	/** When events are sent, for the panel. */
+	public static final String SYNC_RULE = "Sent at login and logout, when you press Sync now, and at most every hour.";
+
 	static final String RESUME = " Fix it in the plugin settings, or press \"Test connection\" once it works: "
 		+ "sending resumes then. Queued events are kept.";
 
@@ -30,14 +33,16 @@ public class QueueView
 	String title;
 	String message;
 	String waiting;
+	/** "hh:mm" of the next sync, or "–". */
+	String nextSync;
 	String lastSent;
 	/** Null when no event has been rejected (the row is hidden). */
 	@Nullable
 	String rejected;
 	List<String> warnings;
-	boolean sendNowEnabled;
-	/** Why "Send now" is disabled, or what it does. */
-	String sendNowTooltip;
+	boolean syncNowEnabled;
+	/** Why "Sync now" is disabled, or what it does. */
+	String syncNowTooltip;
 
 	public static QueueView compute(SenderStatus status, ZoneId zone)
 	{
@@ -45,8 +50,8 @@ public class QueueView
 		StatusView.Level level;
 		String title;
 		String message;
-		boolean sendNow = true;
-		String tooltip = "Send queued events to the server now";
+		boolean syncNow = true;
+		String tooltip = "Send all queued events to the server now";
 
 		switch (status.getState())
 		{
@@ -54,35 +59,35 @@ public class QueueView
 				level = StatusView.Level.NEUTRAL;
 				title = "Starting…";
 				message = "Opening the event queue.";
-				sendNow = false;
+				syncNow = false;
 				tooltip = "The queue is not open yet";
 				break;
 			case OFF:
 				level = StatusView.Level.NEUTRAL;
 				title = "Sending is off";
 				message = "Turn on \"Send data\" in the plugin settings to send events to your server.";
-				sendNow = false;
+				syncNow = false;
 				tooltip = "Sending is off";
 				break;
 			case NOT_CONFIGURED:
 				level = StatusView.Level.NEUTRAL;
 				title = "Not configured";
 				message = "Set the server URL and API key in the plugin settings. Nothing is sent until then.";
-				sendNow = false;
+				syncNow = false;
 				tooltip = "Set the server URL and API key first";
 				break;
 			case CHECKING:
 				level = StatusView.Level.BUSY;
 				title = "Checking the server…";
 				message = "Checking the server's contract version before sending.";
-				sendNow = false;
+				syncNow = false;
 				tooltip = "Already sending";
 				break;
 			case SENDING:
 				level = StatusView.Level.BUSY;
 				title = "Sending…";
 				message = "Sending queued events.";
-				sendNow = false;
+				syncNow = false;
 				tooltip = "Already sending";
 				break;
 			case RETRYING:
@@ -96,7 +101,7 @@ public class QueueView
 				level = StatusView.Level.ERROR;
 				title = "Sending stopped";
 				message = stopMessage(status);
-				sendNow = false;
+				syncNow = false;
 				tooltip = "Sending is stopped. Fix the server URL or API key, or press \"Test connection\".";
 				break;
 			case HELD:
@@ -119,8 +124,7 @@ public class QueueView
 				{
 					level = StatusView.Level.NEUTRAL;
 					title = "Waiting to send";
-					message = "Events are sent every " + EventSender.SEND_INTERVAL.getSeconds() + " seconds, at "
-						+ EventSender.SEND_THRESHOLD + " events and at logout.";
+					message = SYNC_RULE;
 				}
 				break;
 		}
@@ -146,7 +150,29 @@ public class QueueView
 		}
 
 		return new QueueView(level, title, message, String.format("%,d", status.getQueueSize()),
-			lastSent(status, time), rejected, Collections.unmodifiableList(warnings), sendNow, tooltip);
+			nextSync(status, zone), lastSent(status, time), rejected, Collections.unmodifiableList(warnings), syncNow,
+			tooltip);
+	}
+
+	/** The timer's next sync; while retrying, the next attempt. "–" when nothing will be sent. */
+	private static String nextSync(SenderStatus status, ZoneId zone)
+	{
+		Instant at;
+		switch (status.getState())
+		{
+			case IDLE:
+			case CHECKING:
+			case SENDING:
+				at = status.getNextSyncAt();
+				break;
+			case RETRYING:
+				at = status.getRetryAt();
+				break;
+			default:
+				at = null;
+				break;
+		}
+		return at == null ? "–" : DateTimeFormatter.ofPattern("HH:mm").withZone(zone).format(at);
 	}
 
 	private static String stopMessage(SenderStatus status)

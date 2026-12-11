@@ -307,6 +307,8 @@ public class IconUploaderTest
 	/** Game ticks, every few ms, unless a test drives them by hand. */
 	private ScheduledThreadPoolExecutor ticker;
 	private boolean autoTick = true;
+	/** A sync every few ms (icons only go right after one), unless a test syncs by hand. */
+	private boolean autoSync = true;
 	private IconUploader uploader;
 	private SenderSettings settings;
 
@@ -346,6 +348,11 @@ public class IconUploaderTest
 		{
 			IconUploader u = uploader;
 			ticker.scheduleAtFixedRate(u::onGameTick, 1, 1, TimeUnit.MILLISECONDS);
+		}
+		if (autoSync)
+		{
+			IconUploader u = uploader;
+			ticker.scheduleAtFixedRate(u::onSynced, 5, 5, TimeUnit.MILLISECONDS);
 		}
 		return uploader;
 	}
@@ -407,6 +414,76 @@ public class IconUploaderTest
 		}
 		return ids;
 	}
+
+	// ---- Only right after a sync ------------------------------------------------
+
+	@Test
+	public void noIconRequestBeforeASync() throws Exception
+	{
+		autoSync = false;
+		start();
+		uploader.collect(loot(4151, 4152));
+		assertQuiet();
+
+		uploader.onSynced();
+		assertEquals(Arrays.asList(4151, 4152), nextWanted().ids);
+		assertEquals(Arrays.asList(4151, 4152), nextUpload().ids);
+	}
+
+	@Test
+	public void theWindowClosesWhenTheWorkIsDone() throws Exception
+	{
+		autoSync = false;
+		start();
+		uploader.collect(loot(4151));
+		uploader.onSynced();
+		nextWanted();
+		nextUpload();
+		assertQuiet();
+
+		// A new item after the uploads waits for the next sync.
+		uploader.collect(loot(11840));
+		assertQuiet();
+		uploader.onSynced();
+		assertEquals(Collections.singletonList(11840), nextWanted().ids);
+		assertEquals(Collections.singletonList(11840), nextUpload().ids);
+	}
+
+	@Test
+	public void aFailureWaitsForTheNextSync() throws Exception
+	{
+		autoSync = false;
+		start();
+		server.script.add(r -> new MockResponse().setResponseCode(503));
+		uploader.collect(loot(4151));
+		uploader.onSynced();
+		nextWanted();
+		// No retry of its own: the backoff is short, but the window is closed.
+		assertQuiet();
+
+		uploader.onSynced();
+		assertEquals(Collections.singletonList(4151), nextWanted().ids);
+		assertEquals(Collections.singletonList(4151), nextUpload().ids);
+	}
+
+	@Test
+	public void aSyncDuringAFailingRequestKeepsTheWindowOpen() throws Exception
+	{
+		autoSync = false;
+		start();
+		// The answer comes late, so the second sync arrives while the request is in flight.
+		server.script.add(r -> new MockResponse().setResponseCode(503).setHeadersDelay(300, TimeUnit.MILLISECONDS));
+		uploader.collect(loot(4151));
+		uploader.onSynced();
+		TimeUnit.MILLISECONDS.sleep(100);
+		uploader.onSynced();
+		nextWanted();
+		// Retried after the backoff without another sync.
+		assertEquals(Collections.singletonList(4151), nextWanted().ids);
+		assertEquals(Collections.singletonList(4151), nextUpload().ids);
+	}
+
+	// ---- Batching ---------------------------------------------------------------
 
 	@Test
 	public void asksInChunksOf500AndUploadsInBatchesOf100() throws Exception
@@ -478,6 +555,7 @@ public class IconUploaderTest
 		u.updateSettings(settings, true);
 		u.onServerContract(SemVer.parse(Contract.REQUIRED_VERSION));
 		u.collect(loot(1));
+		ticker.scheduleAtFixedRate(u::onSynced, 5, 5, TimeUnit.MILLISECONDS);
 		assertEquals(IconResult.Kind.FAILED, contacts.poll(WAIT.toMillis(), TimeUnit.MILLISECONDS));
 		assertEquals(IconResult.Kind.RATE_LIMITED, contacts.poll(WAIT.toMillis(), TimeUnit.MILLISECONDS));
 		assertEquals(IconResult.Kind.OK, contacts.poll(WAIT.toMillis(), TimeUnit.MILLISECONDS));

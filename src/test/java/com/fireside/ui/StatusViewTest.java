@@ -31,15 +31,17 @@ public class StatusViewTest
 			+ "refused)." : null, rateLimited, false, false, next, null, Collections.emptyList());
 	}
 
+	/** Synced at the last contact, as after a sync. */
 	private static SenderStatus status(ConnectionStatus connection)
 	{
-		return status(State.IDLE, null, null, null, connection);
+		return new SenderStatus(State.IDLE, 0, 0, null, 0, connection.getLastContactAt(), null, null, null, null,
+			null, null, connection);
 	}
 
 	private static SenderStatus status(State state, @Nullable StopReason stop, @Nullable String detail,
 		@Nullable String tooOld, ConnectionStatus connection)
 	{
-		return new SenderStatus(state, 0, 0, null, 0, null, detail, stop, tooOld, null, connection);
+		return new SenderStatus(state, 0, 0, null, 0, null, null, null, detail, stop, tooOld, null, connection);
 	}
 
 	private static StatusView view(String url, String key, SenderStatus status)
@@ -96,12 +98,22 @@ public class StatusViewTest
 	}
 
 	@Test
-	public void connectedShowsTheLastContact()
+	public void connectedShowsTheLastSync()
 	{
 		StatusView view = view(status(connection(NOW.minusSeconds(12), 0, false, null)));
 		assertEquals("Connected", view.getTitle());
 		assertEquals(StatusView.Level.OK, view.getLevel());
-		assertEquals("Last contact: 12 s ago.", view.getMessage());
+		assertEquals("Last sync: 12 s ago.", view.getMessage());
+	}
+
+	@Test
+	public void connectedBeforeTheFirstSyncSaysWhenItComes()
+	{
+		// Only a verify so far (start-up): connected, but nothing synced.
+		StatusView view = view(status(State.IDLE, null, null, null, connection(NOW.minusSeconds(3), 0, false, null)));
+		assertEquals("Connected", view.getTitle());
+		assertEquals("Not synced yet. Sent at login and logout, when you press Sync now, and at most every hour.",
+			view.getMessage());
 	}
 
 	@Test
@@ -110,7 +122,7 @@ public class StatusViewTest
 		// No polling while connected: logged out for an hour is still connected.
 		StatusView view = view(status(connection(NOW.minus(Duration.ofHours(1)), 0, false, null)));
 		assertEquals("Connected", view.getTitle());
-		assertEquals("Last contact: 1 h ago.", view.getMessage());
+		assertEquals("Last sync: 1 h ago.", view.getMessage());
 	}
 
 	@Test
@@ -133,7 +145,7 @@ public class StatusViewTest
 		assertEquals(StatusView.Level.WARNING, view.getLevel());
 		assertTrue(view.getMessage(), view.getMessage().contains("connection refused"));
 		assertTrue(view.getMessage(), view.getMessage().contains("Next attempt at 18:00:07"));
-		assertTrue(view.getMessage(), view.getMessage().contains("Last contact: 10 s ago"));
+		assertTrue(view.getMessage(), view.getMessage().contains("Last sync: 10 s ago"));
 	}
 
 	@Test
