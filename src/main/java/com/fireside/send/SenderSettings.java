@@ -31,10 +31,14 @@ public class SenderSettings
 		return ServerUrl.parse(serverUrl);
 	}
 
-	/** True when both the URL and a well-formed key are set. */
+	/**
+	 * True when the URL and a well-formed key are set, and the URL is https or
+	 * on this computer ({@link ServerUrl#needsHttps}). Nothing is sent otherwise.
+	 */
 	public boolean isConfigured()
 	{
-		return url() != null && VerifyClient.isValidKey(apiKey);
+		ServerUrl url = url();
+		return url != null && !url.needsHttps() && VerifyClient.isValidKey(apiKey);
 	}
 
 	/** Same server and key (whether sending is on does not matter). */

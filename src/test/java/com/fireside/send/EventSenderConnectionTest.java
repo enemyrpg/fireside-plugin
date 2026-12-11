@@ -369,4 +369,26 @@ public class EventSenderConnectionTest
 		}
 		assertEquals(0, server.server.getRequestCount());
 	}
+
+	@Test
+	public void nothingIsSentOverPlainHttpToAnotherMachine() throws Exception
+	{
+		// 0.0.0.0 reaches the fake server on Linux, but is not a loopback host, so https is required.
+		String remote = "http://0.0.0.0:" + server.server.getPort() + "/";
+		start(new SenderSettings(true, remote, FakeIngestServer.KEY));
+		sender.onLogin();
+		sender.testConnection();
+		submit(51);
+		sender.syncNow();
+		sender.onIconContact(true, false);
+		quiet();
+		SenderStatus status = sender.getStatus();
+		assertEquals(SenderStatus.State.NOT_CONFIGURED, status.getState());
+		assertNull(status.getConnection().getLastContactAt());
+		assertEquals(0, server.server.getRequestCount());
+
+		// The same server on loopback is fine.
+		sender.updateSettings(good());
+		awaitConnected();
+	}
 }

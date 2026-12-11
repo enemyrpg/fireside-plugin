@@ -1,17 +1,23 @@
 package com.fireside.net;
 
+import java.util.Locale;
 import java.util.Objects;
 import java.util.regex.Pattern;
 import javax.annotation.Nullable;
 import okhttp3.HttpUrl;
 
 /**
- * The server's base URL from the config, e.g. {@code http://127.0.0.1:3100}.
+ * The server's base URL from the config, e.g. {@code https://dashboard.example.com}
+ * or {@code http://127.0.0.1:3100}.
  * A path prefix is allowed (for a reverse proxy); API paths are added to it.
  */
 public final class ServerUrl
 {
 	private static final Pattern IPV4_LOOPBACK = Pattern.compile("^127\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}$");
+
+	/** Shown when {@link #needsHttps()} is true. */
+	public static final String HTTPS_REQUIRED = "Use https for a server that is not on this computer. "
+		+ "Nothing is sent.";
 
 	private final HttpUrl base;
 
@@ -94,20 +100,21 @@ public final class ServerUrl
 	}
 
 	/**
-	 * True when the API key would travel unencrypted to another machine:
-	 * plain {@code http} to a host that is not loopback. Literal check only
-	 * (no DNS lookup).
+	 * True for plain {@code http} to a host that is not on this computer. The
+	 * plugin sends nothing to such a URL, since the API key and the data would
+	 * travel unencrypted. Loopback means {@code localhost}, {@code ::1} and
+	 * {@code 127.0.0.0/8}; a literal check, without a DNS lookup.
 	 */
-	public boolean isInsecure()
+	public boolean needsHttps()
 	{
 		return !base.isHttps() && !isLoopback(base.host());
 	}
 
 	static boolean isLoopback(String host)
 	{
-		String h = host.toLowerCase();
+		// OkHttp gives IPv6 hosts without brackets and in their shortest form ("::1").
+		String h = host.toLowerCase(Locale.ROOT);
 		return h.equals("localhost")
-			|| h.endsWith(".localhost")
 			|| h.equals("::1")
 			|| IPV4_LOOPBACK.matcher(h).matches();
 	}

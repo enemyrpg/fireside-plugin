@@ -29,6 +29,7 @@ public final class VerifyResult
 		OK,
 		NOT_CONFIGURED,
 		INVALID_URL,
+		HTTPS_REQUIRED,
 		INVALID_KEY,
 		UNKNOWN_HOST,
 		CONNECTION_REFUSED,
@@ -90,7 +91,12 @@ public final class VerifyResult
 	static VerifyResult invalidUrl()
 	{
 		return error(Outcome.INVALID_URL,
-			"Invalid server URL. Use the server's full base address, e.g. http://127.0.0.1:3100.");
+			"Invalid server URL. Use the server's full base address, e.g. https://dashboard.example.com.");
+	}
+
+	static VerifyResult httpsRequired()
+	{
+		return error(Outcome.HTTPS_REQUIRED, ServerUrl.HTTPS_REQUIRED);
 	}
 
 	static VerifyResult invalidKey()
@@ -145,7 +151,7 @@ public final class VerifyResult
 		if (code == 404)
 		{
 			return error(Outcome.NOT_FOUND,
-				"Not found (HTTP 404). Use the server's base URL, e.g. http://127.0.0.1:3100, without /api/v1.");
+				"Not found (HTTP 404). Use the server's base URL, e.g. https://dashboard.example.com, without /api/v1.");
 		}
 		if (code == 429)
 		{

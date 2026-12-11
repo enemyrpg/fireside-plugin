@@ -10,6 +10,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.fireside.Contract;
+import com.fireside.LoopbackServer;
 import com.fireside.event.Event;
 import com.fireside.event.Loot;
 import com.fireside.event.LootItem;
@@ -316,8 +317,8 @@ public class IconUploaderTest
 	public void setUp() throws Exception
 	{
 		server.server.setDispatcher(server);
-		server.server.start();
-		settings = new SenderSettings(true, server.server.url("/").toString(), KEY);
+		LoopbackServer.start(server.server);
+		settings = new SenderSettings(true, LoopbackServer.url(server.server), KEY);
 		executor = new ScheduledThreadPoolExecutor(1);
 		executor.setRemoveOnCancelPolicy(true);
 		ticker = new ScheduledThreadPoolExecutor(1);

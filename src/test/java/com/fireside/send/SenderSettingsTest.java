@@ -26,6 +26,16 @@ public class SenderSettingsTest
 	}
 
 	@Test
+	public void remoteHttpIsNotConfigured()
+	{
+		assertFalse(new SenderSettings(true, "http://dashboard.example.com", "fs_key").isConfigured());
+		assertFalse(new SenderSettings(true, "http://192.168.1.2:3100", "fs_key").isConfigured());
+		assertTrue(new SenderSettings(true, "https://dashboard.example.com", "fs_key").isConfigured());
+		assertTrue(new SenderSettings(true, "http://localhost:3100", "fs_key").isConfigured());
+		assertTrue(new SenderSettings(true, "http://[::1]:3100", "fs_key").isConfigured());
+	}
+
+	@Test
 	public void sameConnectionIgnoresTheOnOffSwitchAndWhitespace()
 	{
 		SenderSettings a = new SenderSettings(true, "http://127.0.0.1:3100", "fs_key");

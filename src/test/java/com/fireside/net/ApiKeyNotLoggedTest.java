@@ -10,6 +10,7 @@ import ch.qos.logback.classic.spi.IThrowableProxy;
 import ch.qos.logback.core.read.ListAppender;
 import com.google.gson.Gson;
 import com.fireside.Contract;
+import com.fireside.LoopbackServer;
 import java.time.Duration;
 import java.time.Instant;
 import okhttp3.OkHttpClient;
@@ -41,7 +42,7 @@ public class ApiKeyNotLoggedTest
 		root.addAppender(appender);
 
 		server = new MockWebServer();
-		server.start();
+		LoopbackServer.start(server);
 		Instant t0 = Instant.parse("2026-11-13T18:00:00Z");
 		client = new VerifyClient(new OkHttpClient(), new Gson(), new VerifyClientTest.StepClock(t0, t0),
 			Duration.ofSeconds(2), Duration.ofSeconds(2));
@@ -58,7 +59,7 @@ public class ApiKeyNotLoggedTest
 	@Test
 	public void keyIsNeverLoggedOrShown() throws Exception
 	{
-		String url = server.url("/").toString();
+		String url = LoopbackServer.url(server);
 
 		server.enqueue(new MockResponse().setResponseCode(200)
 			.setBody(VerifyClientTest.okBody(Contract.REQUIRED_VERSION, Instant.parse("2026-11-13T18:00:00Z"))));

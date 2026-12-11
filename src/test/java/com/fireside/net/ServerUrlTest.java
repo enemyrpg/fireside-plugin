@@ -58,30 +58,40 @@ public class ServerUrlTest
 	}
 
 	@Test
-	public void loopbackHttpIsNotInsecure()
+	public void loopbackHttpDoesNotNeedHttps()
 	{
-		assertFalse(url("http://localhost:3100").isInsecure());
-		assertFalse(url("http://LOCALHOST:3100").isInsecure());
-		assertFalse(url("http://tracker.localhost").isInsecure());
-		assertFalse(url("http://127.0.0.1:3100").isInsecure());
-		assertFalse(url("http://127.0.0.5").isInsecure());
-		assertFalse(url("http://[::1]:3100").isInsecure());
+		assertFalse(url("http://localhost:3100").needsHttps());
+		assertFalse(url("http://LOCALHOST:3100").needsHttps());
+		assertFalse(url("http://127.0.0.1:3100").needsHttps());
+		assertFalse(url("http://127.0.0.5").needsHttps());
+		assertFalse(url("http://[::1]:3100").needsHttps());
+		assertFalse(url("http://[0:0:0:0:0:0:0:1]:3100").needsHttps());
 	}
 
 	@Test
-	public void remoteHttpIsInsecure()
+	public void remoteHttpNeedsHttps()
 	{
-		assertTrue(url("http://192.168.1.2:3100").isInsecure());
-		assertTrue(url("http://10.0.0.5").isInsecure());
-		assertTrue(url("http://tracker.example.com").isInsecure());
-		assertTrue(url("http://localhost.example.com").isInsecure());
-		assertTrue(url("http://[fe80::1]").isInsecure());
+		assertTrue(url("http://192.168.1.2:3100").needsHttps());
+		assertTrue(url("http://10.0.0.5").needsHttps());
+		assertTrue(url("http://dashboard.example.com").needsHttps());
+		assertTrue(url("http://localhost.example.com").needsHttps());
+		// Not guaranteed to resolve to loopback.
+		assertTrue(url("http://tracker.localhost").needsHttps());
+		assertTrue(url("http://[fe80::1]").needsHttps());
+		assertTrue(url("http://128.0.0.1").needsHttps());
 	}
 
 	@Test
-	public void httpsIsNeverInsecure()
+	public void httpsNeverNeedsMore()
 	{
-		assertFalse(url("https://tracker.example.com").isInsecure());
-		assertFalse(url("https://192.168.1.2:3100").isInsecure());
+		assertFalse(url("https://dashboard.example.com").needsHttps());
+		assertFalse(url("https://192.168.1.2:3100").needsHttps());
+		assertFalse(url("https://localhost:3100").needsHttps());
+	}
+
+	@Test
+	public void remoteHttpStillParsesForTheDashboardButton()
+	{
+		assertEquals("http://dashboard.example.com/", url("http://dashboard.example.com").dashboardUrl().toString());
 	}
 }
