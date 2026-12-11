@@ -4,6 +4,18 @@
 Requires JDK 11. If your default Java is not 11, add
 `org.gradle.java.home=/path/to/jdk-11` to `~/.gradle/gradle.properties`.
 
+**Build from source:**
+
+```sh
+git clone https://github.com/enemyrpg/fireside-plugin.git
+cd fireside-plugin
+./gradlew run
+```
+
+This starts RuneLite in developer mode with the plugin loaded. To use it,
+you need a [Fireside server](https://github.com/enemyrpg/fireside); see the
+[README](README.md#getting-started) for the settings.
+
 ```sh
 ./gradlew build         # build and run tests
 ./gradlew run           # start RuneLite with the plugin (-ea --developer-mode --debug)
