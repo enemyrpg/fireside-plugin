@@ -27,11 +27,15 @@ up a server and turn on **Send data**.
 - **Bank value over time**, and what is in your bank.
 - **Quests and achievement diaries.**
 - **Pets**, and where they came from.
+- **Collection log**, if your server is set up to fetch it from
+  [RuneProfile](https://runeprofile.com) and you turn it on for your account.
+  This is optional and done by the server; the plugin sends nothing to
+  RuneProfile, and RuneProfile profiles are public.
 - **A weekly summary** of all of the above.
 
 Your data stays on your own server.
 
-<img src="docs/images/home-mobile.png" alt="Home: time played this week, XP, loot and kills, the latest events and net worth" width="250"> <img src="docs/images/loot-kc-mobile.png" alt="Loot and KC: loot value for the last 7 days, loot by source and kill count per boss" width="250"> <img src="docs/images/bank-mobile.png" alt="Bank: net worth, cash and carried value, and the bank tabs as in the game" width="250">
+<img src="docs/images/home-mobile.png" alt="Home on a phone: time played this week, XP, loot and kills, and the latest sessions, level-ups and collection log items. The account is offline" width="250"> <img src="docs/images/loot-kc-mobile.png" alt="Loot and KC on a phone: loot value for all time, the number of drops and loot by source" width="250"> <img src="docs/images/bank-mobile.png" alt="Bank on a phone: net worth and cash, when the bank was last updated, and the bank tabs as in the game" width="250">
 
 ## You need a server
 The plugin sends to a [Fireside server](https://github.com/enemyrpg/fireside),
