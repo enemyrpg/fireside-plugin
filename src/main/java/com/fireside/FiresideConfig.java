@@ -39,7 +39,7 @@ public interface FiresideConfig extends Config
 
 	@ConfigSection(
 		name = "Data",
-		description = "What to send. Sessions, heartbeats and AFK periods are always sent while sending is on.",
+		description = "What to send. Sessions and AFK time are always sent while sending is on.",
 		position = 1
 	)
 	String dataSection = "data";

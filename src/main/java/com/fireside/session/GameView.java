@@ -1,8 +1,8 @@
 package com.fireside.session;
 
 import com.fireside.event.AccountType;
-import com.fireside.event.SessionHeartbeat;
 import com.fireside.event.XpSnapshot;
+import java.util.List;
 import java.util.Map;
 import javax.annotation.Nullable;
 
@@ -26,8 +26,8 @@ public interface GameView
 	/** {@code min(mouse, keyboard)} idle client ticks (20 ms each). */
 	int idleTicks();
 
-	/** A heartbeat payload for the current position and world. */
-	SessionHeartbeat heartbeat(boolean idle);
+	/** RuneLite {@code WorldType} names of the current world; empty on a plain F2P world. */
+	List<String> worldTypes();
 
 	/**
 	 * XP and real level of every skill, keyed by RuneLite's {@code Skill} name

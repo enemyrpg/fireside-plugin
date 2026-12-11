@@ -232,8 +232,6 @@
       "required": [
         "tabSizes",
         "items",
-        "inventory",
-        "equipment",
         "contentHash"
       ],
       "additionalProperties": false

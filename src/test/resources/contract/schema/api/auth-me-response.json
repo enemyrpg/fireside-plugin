@@ -36,6 +36,21 @@
             },
             "twoFactorEnabled": {
               "type": "boolean"
+            },
+            "numberLocale": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "enum": [
+                    "en-GB",
+                    "de-DE",
+                    "nb-NO"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
             }
           },
           "required": [
@@ -43,7 +58,8 @@
             "username",
             "role",
             "canCreateApiKeys",
-            "twoFactorEnabled"
+            "twoFactorEnabled",
+            "numberLocale"
           ],
           "additionalProperties": false
         },

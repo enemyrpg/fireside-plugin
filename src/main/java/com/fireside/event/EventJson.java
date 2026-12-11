@@ -8,7 +8,6 @@ import java.io.IOException;
 import java.io.StringWriter;
 import java.io.UncheckedIOException;
 import java.time.Instant;
-import javax.annotation.Nullable;
 import javax.inject.Inject;
 import javax.inject.Singleton;
 
@@ -17,9 +16,8 @@ import javax.inject.Singleton;
  * <p>
  * Built on the injected {@link Gson} ({@code newBuilder()}), without
  * {@code serializeNulls}: optional fields that are null are left out. The
- * contract has three fields that must be sent as {@code null} instead
- * ({@code source.name} for {@code PLAYER} loot, and {@code worldLocation} and
- * {@code worldActivity} in heartbeats). Those are written by the adapters
+ * contract has one field that must be sent as {@code null} instead
+ * ({@code source.name} for {@code PLAYER} loot). It is written by the adapter
  * below. The pinned JSON Schema tests check every event type.
  */
 @Singleton
@@ -34,7 +32,6 @@ public class EventJson
 			.disableHtmlEscaping()
 			.registerTypeAdapter(Instant.class, new InstantAdapter().nullSafe())
 			.registerTypeAdapter(LootSource.class, new LootSourceAdapter().nullSafe())
-			.registerTypeAdapter(SessionHeartbeat.class, new HeartbeatAdapter().nullSafe())
 			.create();
 	}
 
@@ -70,18 +67,6 @@ public class EventJson
 		out.setSerializeNulls(true);
 		out.name(name).nullValue();
 		out.setSerializeNulls(serializeNulls);
-	}
-
-	private static void writeNullable(JsonWriter out, String name, @Nullable String value) throws IOException
-	{
-		if (value == null)
-		{
-			writeNull(out, name);
-		}
-		else
-		{
-			out.name(name).value(value);
-		}
 	}
 
 	private static final class InstantAdapter extends TypeAdapter<Instant>
@@ -131,33 +116,6 @@ public class EventJson
 
 		@Override
 		public LootSource read(JsonReader in)
-		{
-			throw new UnsupportedOperationException("events are only written");
-		}
-	}
-
-	private static final class HeartbeatAdapter extends TypeAdapter<SessionHeartbeat>
-	{
-		@Override
-		public void write(JsonWriter out, SessionHeartbeat heartbeat) throws IOException
-		{
-			out.beginObject();
-			out.name("regionId").value(heartbeat.getRegionId());
-			out.name("world").value(heartbeat.getWorld());
-			out.name("worldTypes").beginArray();
-			for (String worldType : heartbeat.getWorldTypes())
-			{
-				out.value(worldType);
-			}
-			out.endArray();
-			writeNullable(out, "worldLocation", heartbeat.getWorldLocation());
-			writeNullable(out, "worldActivity", heartbeat.getWorldActivity());
-			out.name("idle").value(heartbeat.isIdle());
-			out.endObject();
-		}
-
-		@Override
-		public SessionHeartbeat read(JsonReader in)
 		{
 			throw new UnsupportedOperationException("events are only written");
 		}

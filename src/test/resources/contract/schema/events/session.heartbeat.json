@@ -94,5 +94,6 @@
     "type",
     "payload"
   ],
-  "additionalProperties": false
+  "additionalProperties": false,
+  "deprecated": true
 }

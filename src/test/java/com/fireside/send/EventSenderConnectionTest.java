@@ -217,7 +217,7 @@ public class EventSenderConnectionTest
 		sender.onLogin();
 		await("one failure", s -> s.getConnection().getConsecutiveFailures() == 1);
 
-		// ...and the next batch (a heartbeat, say) goes through while verify still fails.
+		// ...and the next batch (an AFK period, say) goes through while verify still fails.
 		submit(1);
 		sender.sendNow();
 		SenderStatus after = await("sent", s -> server.stored.size() == 1 && s.getQueueSize() == 0

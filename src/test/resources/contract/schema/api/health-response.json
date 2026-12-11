@@ -18,13 +18,22 @@
     "timeZone": {
       "type": "string",
       "minLength": 1
+    },
+    "numberLocale": {
+      "type": "string",
+      "enum": [
+        "en-GB",
+        "de-DE",
+        "nb-NO"
+      ]
     }
   },
   "required": [
     "status",
     "serverVersion",
     "contractVersion",
-    "timeZone"
+    "timeZone",
+    "numberLocale"
   ],
   "additionalProperties": false
 }

@@ -43,7 +43,10 @@
                   "logout",
                   "client_closed",
                   "hop",
-                  "timeout"
+                  "plugin_stopped",
+                  "crashed",
+                  "timeout",
+                  "ended"
                 ]
               },
               {

@@ -41,7 +41,9 @@
           "enum": [
             "logout",
             "client_closed",
-            "hop"
+            "hop",
+            "plugin_stopped",
+            "crashed"
           ]
         }
       },

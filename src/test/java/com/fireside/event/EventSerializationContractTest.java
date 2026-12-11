@@ -10,6 +10,7 @@ import com.networknt.schema.JsonSchema;
 import com.networknt.schema.ValidationMessage;
 import com.fireside.bank.ContentHash;
 import com.fireside.contract.ContractPackage;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -46,13 +47,17 @@ public class EventSerializationContractTest
 	static Map<String, EventPayload> examples()
 	{
 		Map<String, EventPayload> examples = new LinkedHashMap<>();
-		examples.put("session.start", new SessionStart("Test Main", AccountType.IRONMAN, 420, "0.1.0"));
-		examples.put("session.heartbeat", new SessionHeartbeat(12342, 420, Collections.singletonList("MEMBERS"),
-			"GERMANY", "Trade - Members", false));
-		examples.put("session.heartbeat (world list not loaded)", new SessionHeartbeat(12342, 420,
-			Collections.emptyList(), null, null, true));
-		examples.put("session.heartbeat (empty activity)", new SessionHeartbeat(0, 302,
-			Arrays.asList("MEMBERS", "PVP"), "UNITED_KINGDOM", "", false));
+		examples.put("session.start", new SessionStart("Test Main", AccountType.IRONMAN, 420,
+			Collections.singletonList("MEMBERS"), "0.2.0"));
+		examples.put("session.start (F2P, no world types)", new SessionStart("Test Main", AccountType.NORMAL, 301,
+			Collections.emptyList(), "0.2.0"));
+		examples.put("session.start (several world types)", new SessionStart("Test Main", AccountType.NORMAL, 302,
+			Arrays.asList("MEMBERS", "PVP", "SEASONAL"), "0.2.0"));
+		examples.put("session.summary", SessionSummary.of(Instant.parse("2026-11-08T18:00:00.250Z"),
+			Instant.parse("2026-11-08T19:42:13.512Z"), Duration.ofMinutes(14).plusMillis(500), false));
+		examples.put("session.summary (recovered)", new SessionSummary(Instant.parse("2026-11-08T18:00:00Z"),
+			Instant.parse("2026-11-08T18:31:00Z"), 1500, 360, true));
+		examples.put("session.summary (zero length)", SessionSummary.of(AT, AT, Duration.ZERO, false));
 		examples.put("session.afk", new SessionAfk(Instant.parse("2026-11-08T19:10:00Z"),
 			Instant.parse("2026-11-08T19:24:30.250Z")));
 		for (SessionEnd.Reason reason : SessionEnd.Reason.values())
@@ -164,6 +169,38 @@ public class EventSerializationContractTest
 	}
 
 	@Test
+	public void sessionStartAndSummaryHaveExactlyTheContractFields()
+	{
+		JsonObject start = payloadOf(new SessionStart("Test Main", AccountType.IRONMAN, 420,
+			Collections.singletonList("MEMBERS"), "0.2.0"));
+		assertEquals("{\"displayName\":\"Test Main\",\"accountType\":\"IRONMAN\",\"world\":420,"
+			+ "\"worldTypes\":[\"MEMBERS\"],\"pluginVersion\":\"0.2.0\"}", start.toString());
+		JsonObject summary = payloadOf(new SessionSummary(Instant.parse("2026-11-08T18:00:00Z"),
+			Instant.parse("2026-11-08T18:31:00Z"), 1500, 360, true));
+		assertEquals("{\"startedAt\":\"2026-11-08T18:00:00.000Z\",\"endedAt\":\"2026-11-08T18:31:00.000Z\","
+			+ "\"activeSeconds\":1500,\"afkSeconds\":360,\"recovered\":true}", summary.toString());
+	}
+
+	@Test
+	public void summaryTotalsAddUpToTheLength()
+	{
+		Instant start = Instant.parse("2026-11-08T18:00:00.400Z");
+		SessionSummary summary = SessionSummary.of(start, start.plusMillis(3_723_600), Duration.ofMillis(600_499),
+			false);
+		assertEquals(3724, summary.getActiveSeconds() + summary.getAfkSeconds());
+		assertEquals(600, summary.getAfkSeconds());
+		SessionSummary allAfk = SessionSummary.of(start, start.plusSeconds(10), Duration.ofSeconds(11), false);
+		assertEquals(10, allAfk.getAfkSeconds());
+		assertEquals(0, allAfk.getActiveSeconds());
+	}
+
+	@Test(expected = IllegalArgumentException.class)
+	public void summaryCannotEndBeforeItStarts()
+	{
+		SessionSummary.of(AT, AT.minusMillis(1), Duration.ZERO, false);
+	}
+
+	@Test
 	public void petDropHasExactlyTheContractFields()
 	{
 		String full = json.toJson(new Event(ids.next(), ACCOUNT, AT, sessionId, new PetDrop(
@@ -241,10 +278,9 @@ public class EventSerializationContractTest
 	@Test
 	public void requiredNullsAreWrittenAndOptionalNullsLeftOut()
 	{
-		JsonObject heartbeat = payloadOf(new SessionHeartbeat(1, 2, Collections.emptyList(), null, null, true));
-		assertTrue(heartbeat.has("worldLocation") && heartbeat.get("worldLocation").isJsonNull());
-		assertTrue(heartbeat.has("worldActivity") && heartbeat.get("worldActivity").isJsonNull());
-		assertEquals("[]", heartbeat.get("worldTypes").toString());
+		JsonObject start = payloadOf(new SessionStart("Test Main", AccountType.NORMAL, 301,
+			Collections.emptyList(), "0.2.0"));
+		assertEquals("[]", start.get("worldTypes").toString());
 
 		JsonObject kc = payloadOf(Kc.builder().boss("Zulrah").killCount(1).build());
 		assertEquals("{\"boss\":\"Zulrah\",\"killCount\":1}", kc.toString());
@@ -273,7 +309,7 @@ public class EventSerializationContractTest
 	public void lineHasNoLineBreaksAndNoHtmlEscaping()
 	{
 		String line = json.toJson(new Event(ids.next(), ACCOUNT, AT, sessionId,
-			new SessionStart("A\nB <o'b>", AccountType.NORMAL, 301, "0.1.0")));
+			new SessionStart("A\nB <o'b>", AccountType.NORMAL, 301, Collections.emptyList(), "0.2.0")));
 		assertFalse(line.contains("\n"));
 		assertTrue(line, line.contains("\"A\\nB <o'b>\""));
 	}

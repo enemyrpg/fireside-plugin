@@ -38,18 +38,23 @@ import com.fireside.send.ConnectionStatus;
 import com.fireside.send.EventSender;
 import com.fireside.send.SenderSettings;
 import com.fireside.send.SenderStatus;
+import com.fireside.session.CheckpointSink;
+import com.fireside.session.CheckpointStore;
 import com.fireside.session.ClientGameView;
+import com.fireside.session.SessionCheckpoint;
 import com.fireside.session.SessionTracker;
 import com.fireside.ui.FiresidePanel;
 import com.fireside.ui.PanelIcon;
 import com.fireside.ui.QueueView;
 import com.fireside.ui.StatusView;
+import java.io.IOException;
 import java.security.SecureRandom;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.util.List;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.function.Consumer;
 import javax.inject.Inject;
@@ -169,8 +174,13 @@ public class FiresidePlugin extends Plugin
 	private IconUploader icons;
 	/** When the icons of the collection log, skills and bosses are checked (once per login). Synchronized. */
 	private volatile IconImporter iconImporter;
-	/** Sessions, heartbeats and AFK. Client thread, except at ClientShutdown. */
+	/** Sessions, AFK and session summaries. Client thread, except at ClientShutdown. */
 	private SessionTracker sessions;
+	/**
+	 * Crash checkpoints. Created once and kept across stop and start, so it
+	 * still knows which sessions ended cleanly. Executor only.
+	 */
+	private CheckpointStore checkpointStore;
 	/** Kill counts and loot. Client thread. */
 	private KillTracker kills;
 	/** TFA's records table into {@code pb.records}. Client thread. */
@@ -271,8 +281,53 @@ public class FiresidePlugin extends Plugin
 			queueSink.submit(event);
 			iconSink.collect(event);
 		};
+		if (checkpointStore == null)
+		{
+			checkpointStore = new CheckpointStore(dataDirectory.joinSegment(CheckpointStore.DIR_NAME), gson,
+				Clock.systemUTC());
+		}
+		CheckpointStore store = checkpointStore;
+		ScheduledThreadPoolExecutor checkpointExecutor = executor;
+		// Sessions another client (or this one, before a restart) never ended. Again on every checkpoint.
+		checkpointExecutor.execute(() -> recoverCrashedSessions(store, checkpointExecutor, queueSink, eventIds));
+		CheckpointSink checkpoints = new CheckpointSink()
+		{
+			@Override
+			public void save(SessionCheckpoint checkpoint)
+			{
+				runOn(checkpointExecutor, () ->
+				{
+					try
+					{
+						store.save(checkpoint);
+					}
+					catch (IOException e)
+					{
+						log.debug("Could not write the session checkpoint", e);
+					}
+					recoverCrashedSessions(store, checkpointExecutor, queueSink, eventIds);
+				});
+			}
+
+			@Override
+			public void clear(String sessionId)
+			{
+				runOn(checkpointExecutor, () ->
+				{
+					try
+					{
+						store.clear(sessionId);
+					}
+					catch (IOException e)
+					{
+						log.debug("Could not delete the session checkpoint", e);
+					}
+				});
+			}
+		};
 		sessions = new SessionTracker(gameView, eventIds, Clock.systemUTC(), eventSink,
-			() -> Duration.ofMinutes(config.afkThresholdMinutes()), config::sendXp, PluginVersion.VERSION);
+			() -> Duration.ofMinutes(config.afkThresholdMinutes()), config::sendXp, PluginVersion.VERSION,
+			checkpoints);
 		SessionTracker tracker = sessions;
 		RaidTracker raids = new RaidTracker(tracker::emitInSession, raidView, itemLookup, config::sendRaidPurples,
 			config::sendKillCounts);
@@ -361,8 +416,8 @@ public class FiresidePlugin extends Plugin
 		}
 		serverContract = null;
 		bankStatus = null;
-		// Queues an open AFK period (cached values only, safe off the client thread) before the
-		// sender stops. No session.end: the server closes the session at its last heartbeat.
+		// Queues an open AFK period, session.summary and session.end (plugin_stopped) from cached
+		// values (safe off the client thread), and clears the checkpoint, before the sender stops.
 		sessions.stop();
 		sessions = null;
 		kills = null;
@@ -441,6 +496,61 @@ public class FiresidePlugin extends Plugin
 			importer.onConnectionChanged();
 		}
 		SwingUtilities.invokeLater(this::refreshPanel);
+	}
+
+	/**
+	 * Queues {@code session.summary} and {@code session.end} ({@code crashed})
+	 * for every crashed session's checkpoint. Executor only. The claimed
+	 * file is deleted in a task after the queue writes. A claimed file is
+	 * never recovered again, so a crash between the claim and the queue write
+	 * leaves that session open (the server closes it after 24 hours) rather
+	 * than closing it twice.
+	 */
+	private static void recoverCrashedSessions(CheckpointStore store, ScheduledThreadPoolExecutor executor,
+		EventSender sender, UuidV7Generator ids)
+	{
+		List<CheckpointStore.Claimed> crashed;
+		try
+		{
+			crashed = store.claimCrashed();
+		}
+		catch (IOException | RuntimeException e)
+		{
+			log.debug("Could not check for crashed sessions", e);
+			return;
+		}
+		for (CheckpointStore.Claimed claimed : crashed)
+		{
+			for (Event event : SessionTracker.recoveredEvents(ids, claimed.checkpoint()))
+			{
+				sender.submit(event);
+			}
+			log.debug("Closed a crashed session from its checkpoint");
+			runOn(executor, () ->
+			{
+				try
+				{
+					store.finish(claimed);
+				}
+				catch (IOException e)
+				{
+					log.debug("Could not delete a recovered session checkpoint", e);
+				}
+			});
+		}
+	}
+
+	/** Runs a task on the executor; dropped if the plugin is already shutting down. */
+	private static void runOn(ScheduledThreadPoolExecutor executor, Runnable task)
+	{
+		try
+		{
+			executor.execute(task);
+		}
+		catch (RejectedExecutionException e)
+		{
+			log.debug("Plugin stopped; checkpoint task skipped");
+		}
 	}
 
 	/** Ends the session and makes sure every queued event is on disk. Never waits for the network. */

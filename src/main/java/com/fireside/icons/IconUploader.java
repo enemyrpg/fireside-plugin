@@ -62,7 +62,8 @@ import okhttp3.Call;
  * <p>
  * <b>When.</b> Only while sending is on, the server is configured, "Upload item
  * icons" is on and the server's contract (from the sender's {@code verify}) is
- * at least {@link Contract#ICONS_VERSION}. An older server gets no icon requests.
+ * at least {@link Contract#ICONS_VERSION} and {@link Contract#REQUIRED_VERSION}.
+ * An older server gets no icon requests, like it gets no events.
  * <p>
  * <b>The import.</b> {@link #importAll} takes the icons of the whole
  * collection log, all skills and all bosses/raids ({@link IconCatalog}) through
@@ -108,6 +109,8 @@ public class IconUploader
 	static final int NAMED_SIDE = 25;
 
 	private static final SemVer ICONS_VERSION = SemVer.parse(Contract.ICONS_VERSION);
+	/** A server the sender holds events for gets no icons either. */
+	private static final SemVer REQUIRED_VERSION = SemVer.parse(Contract.REQUIRED_VERSION);
 	private static final SemVer NAMED_ICONS_VERSION = SemVer.parse(Contract.NAMED_ICONS_VERSION);
 
 	/** One import: what is still open, and the counts for the log. */
@@ -245,7 +248,7 @@ public class IconUploader
 				unauthorized = false;
 				if (!contractOk())
 				{
-					log.debug("Server contract {} has no item icons; skipping icons", version);
+					log.debug("Server contract {} is too old for icons; skipping icons", version);
 					dropWork();
 				}
 				else if (!namedOk())
@@ -338,7 +341,8 @@ public class IconUploader
 
 	private boolean contractOk()
 	{
-		return serverContract != null && serverContract.compareTo(ICONS_VERSION) >= 0;
+		return serverContract != null && serverContract.compareTo(ICONS_VERSION) >= 0
+			&& serverContract.compareTo(REQUIRED_VERSION) >= 0;
 	}
 
 	private boolean namedOk()
