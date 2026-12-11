@@ -33,6 +33,12 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BooleanSupplier;
+import java.util.stream.Stream;
 import java.util.Random;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -69,6 +75,8 @@ public class EventSenderTest
 	private final String sessionId = ids.next();
 	private final LinkedBlockingQueue<SenderStatus> statuses = new LinkedBlockingQueue<>();
 	private final List<ScheduledExecutorService> executors = new ArrayList<>();
+	/** Each sender's queue, to read its file. */
+	private final Map<EventSender, EventQueue> queues = new ConcurrentHashMap<>();
 
 	private FakeIngestServer server;
 	private EventSender sender;
@@ -130,6 +138,7 @@ public class EventSenderTest
 			new VerifyClient(http, RuneLiteAPI.GSON),
 			new Backoff(Duration.ofMillis(40), Duration.ofMillis(200), new Random(1)),
 			Clock.systemUTC(), timing, statuses::add);
+		queues.put(s, queue);
 		s.start(initial);
 		return s;
 	}
@@ -221,7 +230,7 @@ public class EventSenderTest
 
 	private List<String> pendingLines() throws Exception
 	{
-		Path file = queueDir().resolve(EventQueue.PENDING_FILE);
+		Path file = Filepath.Unchecked.getPath(queues.get(sender).pendingFile());
 		return Files.exists(file) ? Files.readAllLines(file, StandardCharsets.UTF_8) : Collections.emptyList();
 	}
 
@@ -746,6 +755,8 @@ public class EventSenderTest
 		List<String> submitted = submit(sender, 5);
 		sender.flush().get();
 		sender.shutdown();
+		// Runs after the shutdown task, so the old queue is closed.
+		sender.flush().get();
 
 		sender = newSender(new SenderSettings(true, server.url(), FakeIngestServer.KEY));
 		sender.syncNow();
@@ -818,6 +829,146 @@ public class EventSenderTest
 			new Random()), Clock.systemUTC(), TIMING, status -> {});
 		assertTrue(s.flush().isDone());
 		s.submit(Event.create(ids, 1L, Instant.now(), sessionId, Kc.builder().boss("x").killCount(1).build()));
-		assertFalse(Files.exists(queueDir().resolve(EventQueue.PENDING_FILE)));
+		assertFalse(Files.exists(queueDir()));
+	}
+
+	// ---- Several clients ------------------------------------------------------------
+
+	/** Waits until {@code condition} holds, checking after every status change (any sender). */
+	private void waitUntil(String what, BooleanSupplier condition) throws Exception
+	{
+		long deadline = System.nanoTime() + WAIT.toNanos();
+		while (!condition.getAsBoolean())
+		{
+			if (System.nanoTime() > deadline)
+			{
+				fail("Timed out waiting for " + what);
+			}
+			statuses.poll(20, TimeUnit.MILLISECONDS);
+		}
+	}
+
+	private static boolean emptyAndIdle(EventSender s)
+	{
+		SenderStatus status = s.getStatus();
+		return status.getState() == SenderStatus.State.IDLE && status.getQueueSize() == 0;
+	}
+
+	/** A second client: started, its start-up check done. */
+	private EventSender startOtherClient() throws Exception
+	{
+		EventSender other = newSender(settings);
+		other.flush().get();
+		waitUntil("start-up check of the other client", () -> !other.getStatus().getConnection().isChecking()
+			&& other.getStatus().getConnection().getLastContactAt() != null);
+		return other;
+	}
+
+	/** Stops a client with its events still queued (e.g. the server was down) and waits until its queue is closed. */
+	private static void closeWithEventsLeft(EventSender s) throws Exception
+	{
+		s.flush().get();
+		s.shutdown();
+		s.flush().get();
+	}
+
+	/** The queue folders of clients, without lock files. */
+	private List<String> clientFolders() throws Exception
+	{
+		try (Stream<Path> list = Files.list(queueDir().resolve(EventQueue.CLIENTS_DIR)))
+		{
+			return list.filter(Files::isDirectory).map(p -> p.getFileName().toString()).collect(Collectors.toList());
+		}
+	}
+
+	@Test
+	public void twoClientsSendingAtTheSameTimeSendEachEventOnce() throws Exception
+	{
+		startSender();
+		EventSender other = startOtherClient();
+		Set<String> mine = new HashSet<>();
+		Set<String> theirs = new HashSet<>();
+		for (int round = 0; round < 5; round++)
+		{
+			mine.addAll(submit(sender, 20));
+			theirs.addAll(submit(other, 20));
+			sender.syncNow();
+			other.syncNow();
+		}
+		waitUntil("both queues sent", () -> emptyAndIdle(sender) && emptyAndIdle(other));
+
+		Set<String> all = new HashSet<>(mine);
+		all.addAll(theirs);
+		assertEquals(all, new HashSet<>(server.stored));
+		int sent = 0;
+		for (FakeIngestServer.Batch batch : server.batches)
+		{
+			sent += batch.eventIds.size();
+			// Each client sends only its own events.
+			assertTrue(mine.containsAll(batch.eventIds) || theirs.containsAll(batch.eventIds));
+		}
+		assertEquals("no event sent twice", all.size(), sent);
+		assertEquals(2, clientFolders().size());
+	}
+
+	@Test
+	public void eventsOfAClientThatClosedAreSentByTheOneStillPlaying() throws Exception
+	{
+		startSender();
+		EventSender closing = startOtherClient();
+		List<String> left = submit(closing, 4);
+		closeWithEventsLeft(closing);
+		assertEquals(2, clientFolders().size());
+
+		List<String> mine = submit(sender, 2);
+		sender.onLogout();
+		awaitEmptyQueue();
+
+		Set<String> all = new HashSet<>(left);
+		all.addAll(mine);
+		assertEquals(all, new HashSet<>(server.stored));
+		assertEquals(all.size(), server.batches.stream().mapToInt(b -> b.eventIds.size()).sum());
+		assertEquals(1, clientFolders().size());
+	}
+
+	@Test
+	public void theHourlyTimerAlsoSendsTheEventsOfAClientThatClosed() throws Exception
+	{
+		startSender(new EventSender.Timing(Duration.ofMillis(400), Duration.ofMillis(50), Duration.ofMillis(100),
+			Duration.ofHours(1)));
+		EventSender closing = startOtherClient();
+		List<String> left = submit(closing, 3);
+		closeWithEventsLeft(closing);
+
+		// This client's own queue is empty: the timer still finds the other one's events.
+		waitUntil("the timer sent them", () -> server.stored.containsAll(left));
+		assertEquals(3, server.stored.size());
+		assertEquals(1, clientFolders().size());
+	}
+
+	@Test
+	public void queueLeftByACrashedClientIsSentAtTheFirstSync() throws Exception
+	{
+		List<String> left = new ArrayList<>();
+		StringBuilder lines = new StringBuilder();
+		for (int i = 0; i < 3; i++)
+		{
+			Event event = Event.create(ids, 1234567890123456789L, Instant.now(), sessionId,
+				Kc.builder().boss("Zulrah").killCount(i + 1).build());
+			left.add(event.getEventId());
+			lines.append(json.toJson(event)).append('\n');
+		}
+		// A crash leaves the folder; the OS has released the lock.
+		Path crashed = queueDir().resolve(EventQueue.CLIENTS_DIR).resolve(UUID.randomUUID().toString());
+		Files.createDirectories(crashed);
+		Files.write(crashed.resolve(EventQueue.PENDING_FILE), lines.toString().getBytes(StandardCharsets.UTF_8));
+
+		startSender();
+		assertEquals(3, sender.getStatus().getQueueSize());
+		assertEquals(0, server.batches.size());
+		sender.syncNow();
+		awaitEmptyQueue();
+		assertEquals(left, server.stored);
+		assertFalse(Files.exists(crashed));
 	}
 }

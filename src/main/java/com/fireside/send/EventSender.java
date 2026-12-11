@@ -68,6 +68,10 @@ import okhttp3.Call;
  * fails stays pending: it is retried after the backoff, after a stop is fixed,
  * or when a held server is new enough.
  * <p>
+ * Every client has its own queue ({@link EventQueue}). At start and at every
+ * trigger, the queues of clients that are gone (closed with events left, or
+ * crashed) are moved into this one first, so they go in the same sync.
+ * <p>
  * <b>Statuses</b> (the {@code POST /ingest} statuses in fireside's {@code docs/api.md}):
  * <ul>
  * <li>200: confirmed events ({@code accepted} and {@code duplicates}) are removed;
@@ -457,8 +461,10 @@ public class EventSender
 	}
 
 	/**
-	 * Writes what is left, cancels timers and the request in flight. The owner
-	 * shuts the executor down afterwards (without waiting for it).
+	 * Writes what is left, cancels timers and the request in flight, and
+	 * closes the queue: an empty one is deleted, one with events is left for
+	 * the next client to send. The owner shuts the executor down afterwards
+	 * (without waiting for it).
 	 */
 	public void shutdown()
 	{
@@ -477,6 +483,8 @@ public class EventSender
 			debounceFuture = null;
 			clearRetry();
 			cancelInFlight();
+			queue.close();
+			queueOpen = false;
 		});
 	}
 
@@ -510,6 +518,13 @@ public class EventSender
 		}
 		if (!queueOpen)
 		{
+			if (closed)
+			{
+				// Only a task that raced with shutdown gets here; like one posted after it.
+				log.debug("Sender is shut down; {} event(s) not written", unsaved.size());
+				unsaved.clear();
+				return;
+			}
 			openQueue();
 			if (!queueOpen)
 			{
@@ -997,6 +1012,7 @@ public class EventSender
 		{
 			return;
 		}
+		adoptLeftovers();
 		syncWanted = true;
 		if (busy && !verifying)
 		{
@@ -1038,6 +1054,10 @@ public class EventSender
 
 	private void onTimer()
 	{
+		if (settings.isEnabled() && settings.isConfigured())
+		{
+			adoptLeftovers();
+		}
 		if (!queueOpen || queue.size() == 0 || !settings.isEnabled() || !settings.isConfigured())
 		{
 			// Nothing to send now: start the wait again, without a request.
@@ -1115,6 +1135,24 @@ public class EventSender
 		{
 			call.cancel();
 			call = null;
+		}
+	}
+
+	/** Takes over the queues of clients that are gone, so this sync sends them too. */
+	private void adoptLeftovers()
+	{
+		if (!queueOpen)
+		{
+			return;
+		}
+		try
+		{
+			queue.adoptLeftovers();
+		}
+		catch (IOException e)
+		{
+			// This client's own queue is fine; tried again at the next sync.
+			log.debug("Could not adopt the queues of other clients", e);
 		}
 	}
 

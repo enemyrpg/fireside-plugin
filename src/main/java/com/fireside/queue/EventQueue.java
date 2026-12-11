@@ -31,9 +31,20 @@ import lombok.extern.slf4j.Slf4j;
 import net.runelite.client.util.Filepath;
 
 /**
- * The on-disk event queue: one event per line (JSONL) in
- * {@value #PENDING_FILE}, and a local error log of events the server rejected
- * in {@value #REJECTED_FILE}. Both live in the plugin's queue folder.
+ * The on-disk event queue of one running client: one event per line (JSONL)
+ * in {@code clients/<token>/}{@value #PENDING_FILE} in the plugin's queue
+ * folder, and a local error log of events the server rejected in
+ * {@value #REJECTED_FILE} at the top of the queue folder (shared by all
+ * clients, append only).
+ * <p>
+ * <b>One queue per client.</b> Several clients (one per account) can run at
+ * once. Each gets its own folder, named by a new random token every time the
+ * queue opens, and holds an OS file lock on {@code clients/<token>.lock} for
+ * as long as it is open ({@link ClientLock}). So a client only ever sends,
+ * counts and rewrites its own events. A queue whose client is gone (closed
+ * with events left, crashed or killed) is claimed by the next client that
+ * opens its queue or starts a sync ({@link #adoptLeftovers}), and its events
+ * are moved into that client's queue, once ({@link Leftovers}).
  * <ul>
  * <li>New events are appended and flushed to disk ({@code force}) right away.</li>
  * <li>Events are removed only by rewriting the file to a temp file and moving it
@@ -51,41 +62,57 @@ public class EventQueue
 {
 	public static final String PENDING_FILE = "pending.jsonl";
 	public static final String REJECTED_FILE = "rejected.jsonl";
+	/** The folder with one queue folder (and lock file) per client. */
+	public static final String CLIENTS_DIR = "clients";
 	static final String TEMP_FILE = "pending.jsonl.tmp";
 
 	private static final String ID_PREFIX = "{\"eventId\":\"";
 	private static final int UUID_LENGTH = 36;
 
-	private final Filepath dir;
-	private final Filepath pending;
+	private final Filepath root;
+	private final Filepath clients;
 	private final Filepath rejected;
-	private final Filepath temp;
 	private final Gson gson;
 	private final Clock clock;
+
+	/** Held from the first {@link #open()} until {@link #close()}. */
+	@Nullable
+	private ClientLock lock;
+	/** This client's folder and files; set with the lock. */
+	private Filepath dir;
+	private Filepath pending;
+	private Filepath temp;
 
 	private boolean open;
 	private int size;
 	private long rejectedCount;
 
 	/**
-	 * @param dir the queue folder (created by {@link #open()} if missing)
+	 * @param root the queue folder (created by {@link #open()} if missing)
 	 */
-	public EventQueue(Filepath dir, Gson gson, Clock clock)
+	public EventQueue(Filepath root, Gson gson, Clock clock)
 	{
-		this.dir = dir;
-		this.pending = dir.joinSegment(PENDING_FILE);
-		this.rejected = dir.joinSegment(REJECTED_FILE);
-		this.temp = dir.joinSegment(TEMP_FILE);
+		this.root = root;
+		this.clients = root.joinSegment(CLIENTS_DIR);
+		this.rejected = root.joinSegment(REJECTED_FILE);
 		this.gson = gson;
 		this.clock = clock;
 	}
 
 	/**
-	 * Creates the folder, removes a temp file left by a crash, counts the
-	 * queued and rejected events and moves unreadable lines to the error log.
+	 * Takes a new token and its lock, creates this client's folder, counts the
+	 * rejected events, and adopts the queues of clients that are gone.
 	 */
 	public void open() throws IOException
 	{
+		clients.createDirectories();
+		if (lock == null)
+		{
+			lock = ClientLock.acquire(clients);
+			dir = clients.joinSegment(lock.token());
+			pending = dir.joinSegment(PENDING_FILE);
+			temp = dir.joinSegment(TEMP_FILE);
+		}
 		dir.createDirectories();
 		temp.deleteIfExists();
 
@@ -140,7 +167,157 @@ public class EventQueue
 			}
 		}
 		open = true;
+		try
+		{
+			adoptLeftovers();
+		}
+		catch (IOException e)
+		{
+			// This queue works without it; tried again at every sync.
+			log.debug("Could not adopt the queues of other clients", e);
+		}
 		log.debug("Event queue opened: {} queued, {} rejected", size, rejectedCount);
+	}
+
+	/**
+	 * Moves the events of every queue whose client is gone into this queue
+	 * (each event once, skipping IDs already here), then deletes that queue.
+	 * Unreadable lines go to the error log. Cheap when there is nothing to
+	 * adopt: one listing of the clients folder.
+	 *
+	 * @return the number of events added to this queue
+	 */
+	public int adoptLeftovers() throws IOException
+	{
+		checkOpen();
+		List<Filepath> claimed = new Leftovers(root, clients, lock.token(), clock).claim();
+		if (claimed.isEmpty())
+		{
+			return 0;
+		}
+		Set<String> known = idsInQueue();
+		int adopted = 0;
+		for (Filepath folder : claimed)
+		{
+			adopted += merge(folder, known);
+			// Only after the events are on disk here: a crash before this merges the folder again, by ID.
+			folder.deleteRecursively();
+			String original = Leftovers.originalOf(folder.getFileName());
+			if (ClientLock.isToken(original))
+			{
+				try
+				{
+					ClientLock.lockFile(clients, original).deleteIfExists();
+				}
+				catch (IOException e)
+				{
+					log.debug("Could not delete the lock file of an adopted queue", e);
+				}
+			}
+		}
+		if (adopted > 0)
+		{
+			log.debug("Adopted {} event(s) queued by a client that is gone", adopted);
+		}
+		return adopted;
+	}
+
+	/**
+	 * Releases this client's lock. An empty queue's folder is deleted first; a
+	 * queue with events is left for the next client to adopt. Events can't be
+	 * added afterwards; {@link #open()} starts again with a new token.
+	 */
+	public void close()
+	{
+		if (lock == null)
+		{
+			return;
+		}
+		if (open && size == 0)
+		{
+			try
+			{
+				dir.deleteRecursively();
+			}
+			catch (IOException e)
+			{
+				log.debug("Could not delete the empty queue folder", e);
+			}
+		}
+		open = false;
+		lock.release();
+		lock = null;
+	}
+
+	/** This client's queue file, or {@code null} before {@link #open()}. */
+	@Nullable
+	public Filepath pendingFile()
+	{
+		return pending;
+	}
+
+	/** Appends the readable, new events of a claimed folder; logs unreadable lines. */
+	private int merge(Filepath folder, Set<String> known) throws IOException
+	{
+		Filepath file = folder.joinSegment(PENDING_FILE);
+		if (!file.exists())
+		{
+			return 0;
+		}
+		List<String> fresh = new ArrayList<>();
+		List<String> unreadable = new ArrayList<>();
+		try (BufferedReader reader = file.openBufferedReader())
+		{
+			for (String line; (line = reader.readLine()) != null; )
+			{
+				if (line.trim().isEmpty())
+				{
+					continue;
+				}
+				String id = eventIdOf(line);
+				if (id == null)
+				{
+					unreadable.add(line);
+				}
+				else if (known.add(id.toLowerCase(Locale.ROOT)))
+				{
+					fresh.add(line);
+				}
+			}
+		}
+		if (!unreadable.isEmpty())
+		{
+			log.warn("Moving {} unreadable line(s) from an adopted event queue to the error log", unreadable.size());
+			appendLines(rejected, toUnreadableLogLines(unreadable));
+			rejectedCount += unreadable.size();
+		}
+		if (!fresh.isEmpty())
+		{
+			appendLines(pending, fresh);
+			size += fresh.size();
+		}
+		return fresh.size();
+	}
+
+	/** The (lowercase) IDs in this client's queue file. */
+	private Set<String> idsInQueue() throws IOException
+	{
+		Set<String> ids = new HashSet<>();
+		if (pending.exists())
+		{
+			try (BufferedReader reader = pending.openBufferedReader())
+			{
+				for (String line; (line = reader.readLine()) != null; )
+				{
+					String id = eventIdOf(line);
+					if (id != null)
+					{
+						ids.add(id.toLowerCase(Locale.ROOT));
+					}
+				}
+			}
+		}
+		return ids;
 	}
 
 	/** Appends events (JSON lines without line breaks) and flushes them to disk. */
