@@ -90,9 +90,27 @@ public class AfkDetector
 		}
 	}
 
-	public boolean isAfk()
+	/**
+	 * The open AFK period as it would be closed at {@code now}, without
+	 * closing it: for the crash checkpoint. Also counts a period whose
+	 * threshold was crossed after the last game tick.
+	 *
+	 * @return the open AFK period ending at {@code now}, or null while active
+	 */
+	@Nullable
+	public SessionAfk openPeriod(Instant now, Duration threshold)
 	{
-		return afkStartedAt != null;
+		Instant start = afkStartedAt;
+		if (start == null)
+		{
+			Instant activity = lastActivity();
+			if (Duration.between(activity, now).minus(threshold).isNegative())
+			{
+				return null;
+			}
+			start = activity;
+		}
+		return new SessionAfk(start, now.isBefore(start) ? start : now);
 	}
 
 	/**
@@ -105,18 +123,9 @@ public class AfkDetector
 	@Nullable
 	public SessionAfk close(Instant now, Duration threshold)
 	{
-		Instant start = afkStartedAt;
+		SessionAfk period = openPeriod(now, threshold);
 		afkStartedAt = null;
-		if (start == null)
-		{
-			Instant activity = lastActivity();
-			if (Duration.between(activity, now).minus(threshold).isNegative())
-			{
-				return null;
-			}
-			start = activity;
-		}
-		return new SessionAfk(start, now.isBefore(start) ? start : now);
+		return period;
 	}
 
 	private Instant lastActivity()

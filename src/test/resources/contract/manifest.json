@@ -1,5 +1,5 @@
 {
-  "contractVersion": "1.41.0",
+  "contractVersion": "1.44.0",
   "eventSchemaVersion": 1,
   "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
   "schemas": [
@@ -76,6 +76,7 @@
     "schema/api/totp-setup-request.json",
     "schema/api/totp-setup-response.json",
     "schema/api/two-factor-status-response.json",
+    "schema/api/update-profile-request.json",
     "schema/api/update-server-settings-request.json",
     "schema/api/update-user-request.json",
     "schema/api/user-response.json",
@@ -96,6 +97,7 @@
     "schema/events/session.end.json",
     "schema/events/session.heartbeat.json",
     "schema/events/session.start.json",
+    "schema/events/session.summary.json",
     "schema/events/xp.snapshot.json"
   ],
   "fixtureKinds": {

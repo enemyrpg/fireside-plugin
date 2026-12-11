@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "API: update-profile-request",
+  "type": "object",
+  "properties": {
+    "numberLocale": {
+      "anyOf": [
+        {
+          "type": "string",
+          "enum": [
+            "en-GB",
+            "de-DE",
+            "nb-NO"
+          ]
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "required": [
+    "numberLocale"
+  ],
+  "additionalProperties": false
+}

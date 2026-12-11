@@ -2,6 +2,7 @@ package com.fireside.session;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
@@ -28,7 +29,7 @@ public class AfkDetectorTest
 	public void noAfkBelowTheThreshold()
 	{
 		idleFor(Duration.ofMinutes(4).plusSeconds(59));
-		assertFalse(afk.isAfk());
+		assertFalse(isAfk());
 		input();
 		assertTrue(periods.isEmpty());
 	}
@@ -40,7 +41,7 @@ public class AfkDetectorTest
 		input();
 		Instant leftAt = now;
 		idleFor(Duration.ofMinutes(14));
-		assertTrue(afk.isAfk());
+		assertTrue(isAfk());
 		input();
 		Instant backAt = now;
 
@@ -48,7 +49,7 @@ public class AfkDetectorTest
 		assertEquals(leftAt, periods.get(0).getStartedAt());
 		assertEquals(backAt, periods.get(0).getEndedAt());
 		assertEquals(Duration.ofMinutes(14), Duration.between(leftAt, backAt).withNanos(0));
-		assertFalse(afk.isAfk());
+		assertFalse(isAfk());
 	}
 
 	@Test
@@ -72,7 +73,7 @@ public class AfkDetectorTest
 			idleFor(Duration.ofMinutes(1));
 			afk.onXpGain(now);
 		}
-		assertFalse(afk.isAfk());
+		assertFalse(isAfk());
 		assertTrue(periods.isEmpty());
 	}
 
@@ -80,7 +81,7 @@ public class AfkDetectorTest
 	public void xpGainEndsAPeriod()
 	{
 		idleFor(Duration.ofMinutes(8));
-		assertTrue(afk.isAfk());
+		assertTrue(isAfk());
 		Instant xpAt = now.plusMillis(300);
 		afk.onXpGain(xpAt);
 		idleFor(TICK);
@@ -97,14 +98,13 @@ public class AfkDetectorTest
 		SessionAfk period = afk.close(logoutAt, FIVE_MIN);
 		assertEquals(START, period.getStartedAt());
 		assertEquals(logoutAt, period.getEndedAt());
-		assertFalse(afk.isAfk());
 	}
 
 	@Test
 	public void closeCatchesAThresholdCrossedSinceTheLastTick()
 	{
 		idleFor(Duration.ofMinutes(5).minusMillis(300));
-		assertFalse(afk.isAfk());
+		assertFalse(isAfk());
 		Instant logoutAt = START.plus(FIVE_MIN);
 		SessionAfk period = afk.close(logoutAt, FIVE_MIN);
 		assertEquals(START, period.getStartedAt());
@@ -124,9 +124,9 @@ public class AfkDetectorTest
 		// Ten minutes on the login screen without input, then logged in.
 		lastInput = START.minus(Duration.ofMinutes(10));
 		idleFor(Duration.ofMinutes(4));
-		assertFalse(afk.isAfk());
+		assertFalse(isAfk());
 		idleFor(Duration.ofMinutes(2));
-		assertTrue(afk.isAfk());
+		assertTrue(isAfk());
 		input();
 		assertEquals(START, periods.get(0).getStartedAt());
 	}
@@ -140,7 +140,7 @@ public class AfkDetectorTest
 			now = now.plus(TICK);
 			afk.onTick(now, i * 10, FIVE_MIN);
 		}
-		assertTrue(afk.isAfk());
+		assertTrue(isAfk());
 	}
 
 	@Test
@@ -152,17 +152,44 @@ public class AfkDetectorTest
 			now = now.plus(TICK);
 			afk.onTick(now, 0, FIVE_MIN);
 		}
-		assertFalse(afk.isAfk());
+		assertFalse(isAfk());
 	}
 
 	@Test
 	public void lowerThresholdAppliesAtOnce()
 	{
 		idleFor(Duration.ofMinutes(3));
-		assertFalse(afk.isAfk());
+		assertFalse(isAfk());
 		now = now.plus(TICK);
 		afk.onTick(now, idleTicks(), Duration.ofMinutes(2));
-		assertTrue(afk.isAfk());
+		assertNotNull(afk.openPeriod(now, Duration.ofMinutes(2)));
+	}
+
+	@Test
+	public void openPeriodDoesNotCloseIt()
+	{
+		idleFor(Duration.ofMinutes(7));
+		SessionAfk open = afk.openPeriod(now, FIVE_MIN);
+		assertEquals(START, open.getStartedAt());
+		assertEquals(now, open.getEndedAt());
+		assertEquals(open, afk.openPeriod(now, FIVE_MIN));
+		idleFor(Duration.ofMinutes(1));
+		input();
+		assertEquals(1, periods.size());
+		assertEquals(START, periods.get(0).getStartedAt());
+	}
+
+	@Test
+	public void openPeriodIsNullWhileActive()
+	{
+		idleFor(Duration.ofMinutes(2));
+		assertNull(afk.openPeriod(now, FIVE_MIN));
+	}
+
+	/** An AFK period is open at the current tick. */
+	private boolean isAfk()
+	{
+		return afk.openPeriod(now, FIVE_MIN) != null;
 	}
 
 	private void idleFor(Duration duration)

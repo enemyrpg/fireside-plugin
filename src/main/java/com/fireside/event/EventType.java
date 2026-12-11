@@ -4,8 +4,8 @@ package com.fireside.event;
 public enum EventType
 {
 	SESSION_START("session.start"),
-	SESSION_HEARTBEAT("session.heartbeat"),
 	SESSION_AFK("session.afk"),
+	SESSION_SUMMARY("session.summary"),
 	SESSION_END("session.end"),
 	XP_SNAPSHOT("xp.snapshot"),
 	LOOT("loot"),

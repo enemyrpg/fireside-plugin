@@ -73,8 +73,8 @@ import okhttp3.Call;
  * temporary failure is retried with the same backoff as events, so while the
  * server is down it is checked at least every 5 minutes. After 401, 404 or a
  * redirect nothing is checked until the config changes or "Test connection"
- * succeeds. There is no polling while connected: heartbeats confirm the
- * connection during play.
+ * succeeds. There is no polling while connected: the batches sent during
+ * play confirm the connection.
  */
 @Slf4j
 public class EventSender

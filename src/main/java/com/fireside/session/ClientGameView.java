@@ -1,7 +1,6 @@
 package com.fireside.session;
 
 import com.fireside.event.AccountType;
-import com.fireside.event.SessionHeartbeat;
 import com.fireside.event.XpSnapshot;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -15,25 +14,18 @@ import net.runelite.api.Client;
 import net.runelite.api.Player;
 import net.runelite.api.Skill;
 import net.runelite.api.WorldType;
-import net.runelite.api.coords.LocalPoint;
-import net.runelite.api.coords.WorldPoint;
 import net.runelite.api.gameval.VarbitID;
-import net.runelite.client.game.WorldService;
-import net.runelite.http.api.worlds.World;
-import net.runelite.http.api.worlds.WorldResult;
 
 /** {@link GameView} over the RuneLite client. Client thread only. */
 @Slf4j
 public class ClientGameView implements GameView
 {
 	private final Client client;
-	private final WorldService worldService;
 
 	@Inject
-	public ClientGameView(Client client, WorldService worldService)
+	public ClientGameView(Client client)
 	{
 		this.client = client;
-		this.worldService = worldService;
 	}
 
 	@Override
@@ -81,25 +73,14 @@ public class ClientGameView implements GameView
 	}
 
 	@Override
-	public SessionHeartbeat heartbeat(boolean idle)
+	public List<String> worldTypes()
 	{
-		int world = client.getWorld();
 		List<String> worldTypes = new ArrayList<>();
 		for (WorldType type : client.getWorldType())
 		{
 			worldTypes.add(type.name());
 		}
-		String location = null;
-		String activity = null;
-		// Cached list; null until RuneLite has loaded it. Never blocks.
-		WorldResult worlds = worldService.getWorlds();
-		World info = worlds == null ? null : worlds.findWorld(world);
-		if (info != null)
-		{
-			location = info.getRegion() == null ? null : info.getRegion().name();
-			activity = info.getActivity();
-		}
-		return new SessionHeartbeat(regionId(), world, worldTypes, location, activity, idle);
+		return worldTypes;
 	}
 
 	@Nullable
@@ -128,18 +109,5 @@ public class ClientGameView implements GameView
 			skills.put(skill.name(), new XpSnapshot.SkillXp(xp.applyAsInt(skill), level));
 		}
 		return skills;
-	}
-
-	/** Instance-aware: inside an instance, the region of the template the instance was copied from. */
-	private int regionId()
-	{
-		Player player = client.getLocalPlayer();
-		LocalPoint local = player == null ? null : player.getLocalLocation();
-		if (local == null)
-		{
-			return 0;
-		}
-		WorldPoint point = WorldPoint.fromLocalInstance(client, local);
-		return point == null ? 0 : point.getRegionID();
 	}
 }

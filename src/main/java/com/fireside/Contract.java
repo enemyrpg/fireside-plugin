@@ -10,14 +10,14 @@ package com.fireside;
 public final class Contract
 {
 	/** Version of the pinned contract package the tests validate against. */
-	public static final String PINNED_VERSION = "1.41.0";
+	public static final String PINNED_VERSION = "1.44.0";
 
 	/**
 	 * Lowest server contract version the plugin sends events to. A server that
 	 * reports an older version in {@code GET /api/v1/ingest/verify} gets a
 	 * warning in the panel, and the queue is held back.
 	 */
-	public static final String REQUIRED_VERSION = "1.17.0";
+	public static final String REQUIRED_VERSION = "1.44.0";
 
 	/**
 	 * Lowest server contract version with the item icon endpoints. An

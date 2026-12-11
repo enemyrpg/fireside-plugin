@@ -9,6 +9,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.fireside.Contract;
 import com.fireside.event.Event;
 import com.fireside.event.Loot;
 import com.fireside.event.LootItem;
@@ -351,7 +352,7 @@ public class IconUploaderTest
 
 	private IconUploader start()
 	{
-		return start(FAST, "1.18.0");
+		return start(FAST, Contract.REQUIRED_VERSION);
 	}
 
 	private Event loot(Integer... itemIds)
@@ -416,7 +417,7 @@ public class IconUploaderTest
 		}
 		// A long gather delay: loads are spread over game ticks, and a slow machine must not split batches.
 		start(new IconUploader.Timing(Duration.ofMillis(50), Duration.ofSeconds(2), Duration.ofMillis(10),
-			Duration.ofSeconds(5)), "1.18.0").collect(loot(range(0, 650)));
+			Duration.ofSeconds(5)), Contract.REQUIRED_VERSION).collect(loot(range(0, 650)));
 
 		assertEquals(range(0, 500), nextWanted().ids);
 		// Uploads of the first chunk's icons may go before the second wanted.
@@ -475,7 +476,7 @@ public class IconUploaderTest
 		u.setContactListener(contacts::add);
 		uploader = u;
 		u.updateSettings(settings, true);
-		u.onServerContract(SemVer.parse("1.18.0"));
+		u.onServerContract(SemVer.parse(Contract.REQUIRED_VERSION));
 		u.collect(loot(1));
 		assertEquals(IconResult.Kind.FAILED, contacts.poll(WAIT.toMillis(), TimeUnit.MILLISECONDS));
 		assertEquals(IconResult.Kind.RATE_LIMITED, contacts.poll(WAIT.toMillis(), TimeUnit.MILLISECONDS));
@@ -510,7 +511,7 @@ public class IconUploaderTest
 	{
 		autoTick = false;
 		IconUploader u = start(new IconUploader.Timing(Duration.ofMillis(50), Duration.ofMillis(50),
-			Duration.ofMillis(10), Duration.ofMillis(100)), "1.18.0");
+			Duration.ofMillis(10), Duration.ofMillis(100)), Contract.REQUIRED_VERSION);
 		u.collect(loot(7));
 		nextWanted();
 		// Much longer than the load timeout before the first tick: the icon must still load and upload.
@@ -582,12 +583,23 @@ public class IconUploaderTest
 	}
 
 	@Test
+	public void aServerTheSenderHoldsEventsForGetsNoIcons() throws Exception
+	{
+		// Has the icon endpoints, but is older than Contract.REQUIRED_VERSION.
+		IconUploader u = start(FAST, "1.43.0");
+		u.collect(loot(4151, 995));
+		u.importAll(catalog(1000, 1002));
+		assertQuiet();
+		assertTrue(images.loads.isEmpty());
+	}
+
+	@Test
 	public void waitsForTheContractCheck() throws Exception
 	{
 		IconUploader u = start(FAST, null);
 		u.collect(loot(4151));
 		assertQuiet();
-		u.onServerContract(SemVer.parse("1.18.0"));
+		u.onServerContract(SemVer.parse(Contract.REQUIRED_VERSION));
 		assertEquals(Collections.singletonList(4151), nextWanted().ids);
 	}
 
@@ -610,7 +622,7 @@ public class IconUploaderTest
 		images.neverLoad.add(2);
 		// A long load timeout: the others must be uploaded long before it.
 		IconUploader u = start(new IconUploader.Timing(Duration.ofMillis(50), Duration.ofMillis(50),
-			Duration.ofMillis(10), Duration.ofSeconds(30)), "1.18.0");
+			Duration.ofMillis(10), Duration.ofSeconds(30)), Contract.REQUIRED_VERSION);
 		u.collect(loot(1, 2, 3));
 		Received wanted = nextWanted();
 		Received upload = nextUpload();
@@ -624,7 +636,7 @@ public class IconUploaderTest
 	{
 		images.neverLoad.add(2);
 		IconUploader u = start(new IconUploader.Timing(Duration.ofMillis(50), Duration.ofMillis(50),
-			Duration.ofMillis(10), Duration.ofMillis(100)), "1.18.0");
+			Duration.ofMillis(10), Duration.ofMillis(100)), Contract.REQUIRED_VERSION);
 		u.collect(loot(2));
 		nextWanted();
 		assertQuiet();
@@ -680,7 +692,7 @@ public class IconUploaderTest
 		assertEquals("Bearer " + KEY, nextWanted().authorization);
 
 		u.updateSettings(new SenderSettings(true, settings.getServerUrl(), OTHER_KEY), true);
-		u.onServerContract(SemVer.parse("1.18.0"));
+		u.onServerContract(SemVer.parse(Contract.REQUIRED_VERSION));
 		u.collect(loot(4151));
 		Received again = nextWanted();
 		assertEquals(Collections.singletonList(4151), again.ids);
@@ -689,7 +701,7 @@ public class IconUploaderTest
 
 	// ---- The import of the collection log, skills and bosses ------------------------
 
-	private static final String NAMED = "1.29.0";
+	private static final String NAMED = Contract.REQUIRED_VERSION;
 
 	private static final Set<String> NAMES = new TreeSet<>(Arrays.asList("SKILL:OVERALL", "SKILL:ATTACK",
 		"BOSS:Zulrah", "BOSS:Kree'Arra"));
@@ -793,22 +805,6 @@ public class IconUploaderTest
 	}
 
 	@Test
-	public void aServerBeforeNamedIconsGetsNoImportButEventIconsStillWork() throws Exception
-	{
-		IconUploader u = start(FAST, "1.28.0");
-		u.importAll(catalog(1000, 1030));
-		assertQuiet();
-
-		u.collect(loot(4151));
-		Received wanted = nextWanted();
-		assertEquals(Collections.singletonList(4151), wanted.ids);
-		assertTrue(wanted.names.isEmpty());
-		assertEquals(Collections.singletonList(4151), nextUpload().ids);
-		assertQuiet();
-		assertTrue(images.spriteLoads.isEmpty());
-	}
-
-	@Test
 	public void theImportWaitsForTheContractCheck() throws Exception
 	{
 		IconUploader u = start(FAST, null);
@@ -823,7 +819,7 @@ public class IconUploaderTest
 	{
 		IconUploader u = start(FAST, null);
 		u.importAll(catalog(1000, 1002));
-		u.onServerContract(SemVer.parse("1.18.0"));
+		u.onServerContract(SemVer.parse("1.43.0"));
 		assertQuiet();
 	}
 

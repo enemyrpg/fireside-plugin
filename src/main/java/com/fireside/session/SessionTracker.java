@@ -5,11 +5,14 @@ import com.fireside.event.EventPayload;
 import com.fireside.event.SessionAfk;
 import com.fireside.event.SessionEnd;
 import com.fireside.event.SessionStart;
+import com.fireside.event.SessionSummary;
 import com.fireside.event.UuidV7Generator;
 import com.fireside.event.XpSnapshot;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -19,12 +22,16 @@ import lombok.extern.slf4j.Slf4j;
 import net.runelite.api.GameState;
 
 /**
- * Session state machine: {@code session.start}, {@code session.heartbeat},
- * {@code session.afk}, {@code session.end} and the session's
+ * Session state machine: {@code session.start}, {@code session.afk},
+ * {@code session.summary}, {@code session.end} and the session's
  * {@code xp.snapshot}s ({@code login}, {@code interval}, {@code logout}).
  * <p>
  * Every event is created (and gets its ID) when it happens, in game order,
  * so {@code session.end} always sorts before the next {@code session.start}.
+ * Every session ends with {@code session.summary} (active and AFK time)
+ * immediately followed by {@code session.end}. While a session runs, a crash
+ * checkpoint is handed to the {@link CheckpointSink} at the start and then
+ * every {@link #CHECKPOINT_INTERVAL}; a clean end clears it.
  * <p>
  * Called on the client thread, except {@link #onClientShutdown()}, which
  * only uses cached values. All methods are synchronized for that reason.
@@ -32,7 +39,8 @@ import net.runelite.api.GameState;
 @Slf4j
 public class SessionTracker
 {
-	public static final Duration HEARTBEAT_INTERVAL = Duration.ofSeconds(60);
+	/** How often the running session's crash checkpoint is written (locally, never sent). */
+	public static final Duration CHECKPOINT_INTERVAL = Duration.ofMinutes(1);
 	/** How often an {@code interval} snapshot is considered; only sent if XP changed. */
 	public static final Duration XP_SNAPSHOT_INTERVAL = Duration.ofMinutes(5);
 
@@ -53,6 +61,7 @@ public class SessionTracker
 	/** The "XP" toggle. */
 	private final BooleanSupplier xpEnabled;
 	private final String pluginVersion;
+	private final CheckpointSink checkpoints;
 	private final XpGainTracker xp = new XpGainTracker();
 	private final XpSnapshots xpSnapshots = new XpSnapshots();
 
@@ -67,7 +76,11 @@ public class SessionTracker
 	@Nullable
 	private String sessionId;
 	@Nullable
-	private Instant nextHeartbeat;
+	private Instant startedAt;
+	/** Total of the session's {@code session.afk} periods so far. */
+	private Duration afkTotal = Duration.ZERO;
+	@Nullable
+	private Instant nextCheckpoint;
 	@Nullable
 	private AfkDetector afk;
 	/** When the connection was lost, until it recovers. A logout after it ends the session then. */
@@ -80,7 +93,7 @@ public class SessionTracker
 	private Instant nextXpCheck;
 
 	public SessionTracker(GameView game, UuidV7Generator ids, Clock clock, Consumer<Event> sink,
-		Supplier<Duration> afkThreshold, BooleanSupplier xpEnabled, String pluginVersion)
+		Supplier<Duration> afkThreshold, BooleanSupplier xpEnabled, String pluginVersion, CheckpointSink checkpoints)
 	{
 		this.game = game;
 		this.ids = ids;
@@ -89,6 +102,7 @@ public class SessionTracker
 		this.afkThreshold = afkThreshold;
 		this.xpEnabled = xpEnabled;
 		this.pluginVersion = pluginVersion;
+		this.checkpoints = checkpoints;
 	}
 
 	/** The "Send data" toggle. Off behaves like {@link #stop()}; on starts a session if logged in. */
@@ -135,7 +149,7 @@ public class SessionTracker
 				inGame = false;
 				connectionLostAt = null;
 				// The next LOGGED_IN starts a new session on the new world.
-				end(SessionEnd.Reason.HOP, clock.instant());
+				end(SessionEnd.Reason.HOP, clock.instant(), true);
 				return false;
 			case LOGIN_SCREEN:
 			case LOGIN_SCREEN_AUTHENTICATOR:
@@ -144,7 +158,7 @@ public class SessionTracker
 				inGame = false;
 				connectionLostAt = null;
 				// The logout snapshot is built from the cache first; the stats may be cleared by now.
-				boolean ended = end(SessionEnd.Reason.LOGOUT, at);
+				boolean ended = end(SessionEnd.Reason.LOGOUT, at, true);
 				xp.reset();
 				xpSnapshots.reset();
 				return ended;
@@ -174,17 +188,11 @@ public class SessionTracker
 		SessionAfk period = afk.onTick(now, game.idleTicks(), afkThreshold.get());
 		if (period != null)
 		{
-			emit(now, period);
+			emitAfk(now, period);
 		}
-		if (!now.isBefore(nextHeartbeat))
+		if (!now.isBefore(nextCheckpoint))
 		{
-			emit(now, game.heartbeat(afk.isAfk()));
-			nextHeartbeat = nextHeartbeat.plus(HEARTBEAT_INTERVAL);
-			if (!nextHeartbeat.isAfter(now))
-			{
-				// Behind by more than an interval (e.g. after a connection loss): no catch-up burst.
-				nextHeartbeat = now.plus(HEARTBEAT_INTERVAL);
-			}
+			saveCheckpoint(now);
 		}
 		xpTick(now);
 	}
@@ -206,22 +214,37 @@ public class SessionTracker
 	/** {@code ClientShutdown}: ends the session from cached values. */
 	public synchronized void onClientShutdown()
 	{
-		end(SessionEnd.Reason.CLIENT_CLOSED, clock.instant());
+		end(SessionEnd.Reason.CLIENT_CLOSED, clock.instant(), true);
 		inGame = false;
 	}
 
 	/**
-	 * The plugin stops (or sending is turned off) while the game goes on.
-	 * Sends an open AFK period, but no {@code session.end}: no reason fits,
-	 * and the server closes the session at its last heartbeat (timeout).
+	 * The plugin stops (or sending is turned off) while the game goes on:
+	 * an open AFK period, {@code session.summary} and
+	 * {@code session.end} ({@code plugin_stopped}). No {@code logout} XP
+	 * snapshot, since the player did not log out; the next session's
+	 * {@code login} snapshot catches up.
 	 */
 	public synchronized void stop()
 	{
-		if (state == State.ACTIVE)
-		{
-			closeAfk(clock.instant());
-		}
-		clearSession();
+		end(SessionEnd.Reason.PLUGIN_STOPPED, clock.instant(), false);
+	}
+
+	/**
+	 * The events that close a session the client never ended (a crash), from
+	 * its checkpoint: {@code session.summary} ({@code recovered}) and
+	 * {@code session.end} ({@code crashed}), both at the checkpoint's
+	 * {@code lastSeenAt}, in the crashed session. Their IDs are new; the
+	 * server orders by {@code occurredAt} first.
+	 */
+	public static List<Event> recoveredEvents(UuidV7Generator ids, SessionCheckpoint checkpoint)
+	{
+		Instant at = checkpoint.getLastSeenAt();
+		return Arrays.asList(
+			Event.create(ids, checkpoint.getAccountHash(), at, checkpoint.getSessionId(),
+				checkpoint.recoveredSummary()),
+			Event.create(ids, checkpoint.getAccountHash(), at, checkpoint.getSessionId(),
+				new SessionEnd(SessionEnd.Reason.CRASHED)));
 	}
 
 	/**
@@ -295,10 +318,12 @@ public class SessionTracker
 		}
 		accountHash = hash;
 		sessionId = ids.next();
-		emit(now, new SessionStart(name, game.accountType(), game.world(), pluginVersion));
+		emit(now, new SessionStart(name, game.accountType(), game.world(), game.worldTypes(), pluginVersion));
 		afk = new AfkDetector(now);
-		nextHeartbeat = now.plus(HEARTBEAT_INTERVAL);
+		startedAt = now;
+		afkTotal = Duration.ZERO;
 		state = State.ACTIVE;
+		saveCheckpoint(now);
 		loginSnapshotPending = true;
 		log.debug("Session started");
 		// Right after session.start if the stats are already loaded.
@@ -344,33 +369,60 @@ public class SessionTracker
 		}
 	}
 
-	/** @return true if an active session was ended */
-	private boolean end(SessionEnd.Reason reason, Instant at)
+	/**
+	 * In order, all at {@code at}: the open AFK period, the {@code logout}
+	 * XP snapshot (if {@code logoutSnapshot}), {@code session.summary} and
+	 * {@code session.end}. Then the checkpoint is cleared.
+	 *
+	 * @return true if an active session was ended
+	 */
+	private boolean end(SessionEnd.Reason reason, Instant at, boolean logoutSnapshot)
 	{
 		if (state != State.ACTIVE)
 		{
 			clearSession();
 			return false;
 		}
-		closeAfk(at);
-		if (xpEnabled.getAsBoolean() && xpSnapshots.hasBaseline())
+		if (at.isBefore(startedAt))
+		{
+			at = startedAt;
+		}
+		SessionAfk period = afk.close(at, afkThreshold.get());
+		if (period != null)
+		{
+			emitAfk(at, period);
+		}
+		if (logoutSnapshot && xpEnabled.getAsBoolean() && xpSnapshots.hasBaseline())
 		{
 			// From the cache only: safe at ClientShutdown and after the client cleared its stats.
 			emit(at, xpSnapshots.snapshot(XpSnapshot.Reason.LOGOUT));
 		}
+		emit(at, SessionSummary.of(startedAt, at, afkTotal, false));
 		emit(at, new SessionEnd(reason));
+		checkpoints.clear(sessionId);
 		log.debug("Session ended ({})", reason);
 		clearSession();
 		return true;
 	}
 
-	private void closeAfk(Instant at)
+	private void emitAfk(Instant at, SessionAfk period)
 	{
-		SessionAfk period = afk.close(at, afkThreshold.get());
-		if (period != null)
+		afkTotal = afkTotal.plus(Duration.between(period.getStartedAt(), period.getEndedAt()));
+		emit(at, period);
+	}
+
+	/** The totals as of {@code now}, with an open AFK period counted up to {@code now}. */
+	private void saveCheckpoint(Instant now)
+	{
+		Duration afkNow = afkTotal;
+		SessionAfk open = afk.openPeriod(now, afkThreshold.get());
+		if (open != null)
 		{
-			emit(at, period);
+			afkNow = afkNow.plus(Duration.between(open.getStartedAt(), open.getEndedAt()));
 		}
+		checkpoints.save(SessionCheckpoint.of(sessionId, accountHash, SessionSummary.of(startedAt, now, afkNow,
+			false)));
+		nextCheckpoint = now.plus(CHECKPOINT_INTERVAL);
 	}
 
 	private void clearSession()
@@ -378,7 +430,9 @@ public class SessionTracker
 		state = State.LOGGED_OUT;
 		accountHash = Event.NO_ACCOUNT;
 		sessionId = null;
-		nextHeartbeat = null;
+		startedAt = null;
+		afkTotal = Duration.ZERO;
+		nextCheckpoint = null;
 		afk = null;
 		loginSnapshotPending = false;
 		nextXpCheck = null;

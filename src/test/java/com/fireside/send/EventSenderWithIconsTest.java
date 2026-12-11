@@ -73,7 +73,7 @@ public class EventSenderWithIconsTest
 	public void setUp() throws Exception
 	{
 		server = new FakeIngestServer().start();
-		server.contractVersion = "1.18.0";
+		server.contractVersion = Contract.REQUIRED_VERSION;
 		senderExecutor = new ScheduledThreadPoolExecutor(1);
 		iconExecutor = new ScheduledThreadPoolExecutor(1);
 	}
@@ -246,7 +246,7 @@ public class EventSenderWithIconsTest
 	@Test
 	public void aFullIconImportAgainstAFailingIconEndpointDoesNotAffectEvents() throws Exception
 	{
-		server.contractVersion = Contract.NAMED_ICONS_VERSION;
+		server.contractVersion = Contract.REQUIRED_VERSION;
 		server.iconStatus = 500;
 		start();
 		List<String> submitted = submitLoot(3);
@@ -264,32 +264,26 @@ public class EventSenderWithIconsTest
 	}
 
 	@Test
-	public void aServerBeforeNamedIconsGetsEventsAndNoImport() throws Exception
+	public void aServerOlderThanTheRequiredContractHoldsTheQueueAndGetsNoIcons() throws Exception
 	{
-		server.contractVersion = "1.28.0";
-		server.iconStatus = 500;
-		start();
-		sender.sendNow();
-		await("the server's contract", () -> sender.getStatus().getState() == SenderStatus.State.IDLE);
-		statuses.poll(200, TimeUnit.MILLISECONDS);
-		icons.importAll(fullCatalog());
-		statuses.poll(400, TimeUnit.MILLISECONDS);
-		assertTrue("import requests to a 1.28 server: " + server.iconCalls, server.iconCalls.isEmpty());
-
-		List<String> submitted = submitLoot(2);
-		sender.sendNow();
-		assertEventsUnaffected(submitted);
-	}
-
-	@Test
-	public void olderServerStillGetsEventsButNoIconRequests() throws Exception
-	{
-		server.contractVersion = "1.17.0";
+		server.contractVersion = "1.43.0";
 		start();
 		List<String> submitted = submitLoot(3);
 		sender.sendNow();
-		assertEventsUnaffected(submitted);
+		await("held", () -> sender.getStatus().getState() == SenderStatus.State.HELD);
 		statuses.poll(300, TimeUnit.MILLISECONDS);
-		assertTrue("icon requests to a 1.17 server: " + server.iconCalls, server.iconCalls.isEmpty());
+		icons.importAll(fullCatalog());
+		statuses.poll(300, TimeUnit.MILLISECONDS);
+		assertTrue("no batches to a 1.43 server", server.batches.isEmpty());
+		assertTrue("no icon requests to a 1.43 server: " + server.iconCalls, server.iconCalls.isEmpty());
+		assertEquals("the queue is kept", 3, sender.getStatus().getQueueSize());
+		assertEquals("nothing in the error log", 0, sender.getStatus().getRejectedCount());
+
+		// The server is upgraded: "Sync now" checks again and the held events go.
+		server.contractVersion = Contract.REQUIRED_VERSION;
+		sender.sendNow();
+		await("all events stored", () -> new HashSet<>(server.stored).containsAll(submitted));
+		await("empty queue", () -> sender.getStatus().getQueueSize() == 0);
+		assertEquals(0, sender.getStatus().getRejectedCount());
 	}
 }

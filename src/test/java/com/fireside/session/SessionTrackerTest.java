@@ -15,8 +15,8 @@ import com.fireside.event.EventType;
 import com.fireside.event.Kc;
 import com.fireside.event.SessionAfk;
 import com.fireside.event.SessionEnd;
-import com.fireside.event.SessionHeartbeat;
 import com.fireside.event.SessionStart;
+import com.fireside.event.SessionSummary;
 import com.fireside.event.UuidV7Generator;
 import com.fireside.event.XpSnapshot;
 import java.time.Duration;
@@ -50,8 +50,10 @@ public class SessionTrackerTest
 	private Duration threshold = Duration.ofMinutes(5);
 	/** Off for the session-only tests; the XP tests turn it on. */
 	private boolean xpEnabled;
-	private final SessionTracker tracker = new SessionTracker(game, new UuidV7Generator(), clock, events::add,
-		() -> threshold, () -> xpEnabled, "0.1.0");
+	private final FakeCheckpoints checkpoints = new FakeCheckpoints();
+	private final UuidV7Generator ids = new UuidV7Generator();
+	private final SessionTracker tracker = new SessionTracker(game, ids, clock, events::add,
+		() -> threshold, () -> xpEnabled, "0.1.0", checkpoints);
 
 	@Before
 	public void setUp()
@@ -100,31 +102,37 @@ public class SessionTrackerTest
 		assertEquals(types(EventType.SESSION_START), types());
 		Event start = events.get(0);
 		assertEquals(ACCOUNT, start.getAccountHash());
-		assertEquals(new SessionStart("Test Main", AccountType.IRONMAN, 420, "0.1.0"), start.getPayload());
+		assertEquals(new SessionStart("Test Main", AccountType.IRONMAN, 420, Collections.singletonList("MEMBERS"),
+			"0.1.0"), start.getPayload());
 		assertNotEquals("sessionId is its own UUID", start.getEventId(), start.getSessionId());
 	}
 
 	@Test
-	public void heartbeatEverySixtySecondsOfWallClock()
+	public void sessionStartHasTheWorldAndItsTypes()
+	{
+		game.world = 301;
+		game.worldTypes = Collections.emptyList();
+		login();
+		SessionStart start = (SessionStart) events.get(0).getPayload();
+		assertEquals(301, start.getWorld());
+		assertEquals("A plain F2P world", Collections.emptyList(), start.getWorldTypes());
+		tracker.onGameState(GameState.HOPPING);
+
+		game.world = 420;
+		game.worldTypes = Arrays.asList("MEMBERS", "SEASONAL");
+		tracker.onGameState(GameState.LOGGED_IN);
+		tick();
+		SessionStart next = (SessionStart) last().getPayload();
+		assertEquals(420, next.getWorld());
+		assertEquals(Arrays.asList("MEMBERS", "SEASONAL"), next.getWorldTypes());
+	}
+
+	@Test
+	public void nothingIsSentWhilePlayingWithoutAfkOrXp()
 	{
 		login();
-		Instant start = events.get(0).getOccurredAt();
-		play(Duration.ofMinutes(3).plusSeconds(1));
-
-		List<Event> heartbeats = ofType(EventType.SESSION_HEARTBEAT);
-		assertEquals(3, heartbeats.size());
-		for (int i = 0; i < 3; i++)
-		{
-			Duration sinceStart = Duration.between(start, heartbeats.get(i).getOccurredAt());
-			assertTrue(sinceStart.toMillis() >= (i + 1) * 60_000L);
-			assertTrue("At most one game tick late", sinceStart.toMillis() < (i + 1) * 60_000L + TICK.toMillis());
-		}
-		SessionHeartbeat heartbeat = (SessionHeartbeat) heartbeats.get(0).getPayload();
-		assertEquals(12342, heartbeat.getRegionId());
-		assertEquals(420, heartbeat.getWorld());
-		assertEquals(Collections.singletonList("MEMBERS"), heartbeat.getWorldTypes());
-		assertFalse(heartbeat.isIdle());
-		assertSameSession();
+		play(Duration.ofMinutes(30));
+		assertEquals("No heartbeats", types(EventType.SESSION_START), types());
 	}
 
 	@Test
@@ -137,6 +145,7 @@ public class SessionTrackerTest
 		Event end = last();
 		assertEquals(new SessionEnd(SessionEnd.Reason.LOGOUT), end.getPayload());
 		assertEquals(clock.instant(), end.getOccurredAt());
+		assertSummaryRightBeforeEnd();
 		assertSameSession();
 		assertEquals(SessionTracker.State.LOGGED_OUT, tracker.state());
 
@@ -152,6 +161,7 @@ public class SessionTrackerTest
 		tracker.onGameState(GameState.HOPPING);
 		Event end = last();
 		assertEquals(new SessionEnd(SessionEnd.Reason.HOP), end.getPayload());
+		assertSummaryRightBeforeEnd();
 
 		tracker.onGameState(GameState.LOADING);
 		game.world = 302;
@@ -163,8 +173,7 @@ public class SessionTrackerTest
 		assertEquals(302, ((SessionStart) start.getPayload()).getWorld());
 		assertNotEquals("New session after a hop", end.getSessionId(), start.getSessionId());
 		play(Duration.ofSeconds(61));
-		assertEquals(start.getSessionId(), last().getSessionId());
-		assertEquals(302, ((SessionHeartbeat) last().getPayload()).getWorld());
+		assertEquals(start, last());
 	}
 
 	@Test
@@ -174,11 +183,12 @@ public class SessionTrackerTest
 		play(Duration.ofSeconds(90));
 		tracker.onClientShutdown();
 		assertEquals(new SessionEnd(SessionEnd.Reason.CLIENT_CLOSED), last().getPayload());
+		assertSummaryRightBeforeEnd();
 		assertSameSession();
 	}
 
 	@Test
-	public void shortConnectionLossKeepsTheSessionWithoutAHeartbeatBurst()
+	public void shortConnectionLossKeepsTheSession()
 	{
 		login();
 		play(Duration.ofSeconds(50));
@@ -187,15 +197,10 @@ public class SessionTrackerTest
 		clock.advance(Duration.ofSeconds(150));
 		tracker.onGameState(GameState.LOADING);
 		tracker.onGameState(GameState.LOGGED_IN);
-		tick();
-
-		assertEquals(types(EventType.SESSION_START, EventType.SESSION_HEARTBEAT), types());
-		Instant resumedAt = clock.instant();
-		play(Duration.ofSeconds(59));
-		assertEquals("Next heartbeat 60 s after the late one", 2, events.size());
-		play(Duration.ofSeconds(2));
-		assertEquals(3, events.size());
-		assertTrue(Duration.between(resumedAt, last().getOccurredAt()).getSeconds() >= 60);
+		play(Duration.ofSeconds(61));
+		assertEquals(types(EventType.SESSION_START), types());
+		tracker.onGameState(GameState.LOGIN_SCREEN);
+		assertEquals(types(EventType.SESSION_START, EventType.SESSION_SUMMARY, EventType.SESSION_END), types());
 		assertSameSession();
 	}
 
@@ -221,9 +226,6 @@ public class SessionTrackerTest
 		Instant leftAt = clock.instant();
 		game.idleFrom(leftAt);
 		play(Duration.ofMinutes(7));
-		SessionHeartbeat lastHeartbeat = (SessionHeartbeat) ofType(EventType.SESSION_HEARTBEAT)
-			.get(ofType(EventType.SESSION_HEARTBEAT).size() - 1).getPayload();
-		assertTrue("Heartbeats after the threshold are idle", lastHeartbeat.isIdle());
 		assertTrue(ofType(EventType.SESSION_AFK).isEmpty());
 
 		game.idleFrom(null);
@@ -247,7 +249,6 @@ public class SessionTrackerTest
 		}
 		play(Duration.ofSeconds(1));
 		assertTrue(ofType(EventType.SESSION_AFK).isEmpty());
-		assertFalse(((SessionHeartbeat) ofType(EventType.SESSION_HEARTBEAT).get(9).getPayload()).isIdle());
 	}
 
 	@Test
@@ -260,9 +261,10 @@ public class SessionTrackerTest
 		tracker.onGameState(GameState.LOGIN_SCREEN);
 		Instant logoutAt = clock.instant();
 
-		List<Event> tail = events.subList(events.size() - 2, events.size());
+		List<Event> tail = events.subList(events.size() - 3, events.size());
 		assertEquals(EventType.SESSION_AFK, tail.get(0).getType());
-		assertEquals(EventType.SESSION_END, tail.get(1).getType());
+		assertEquals(EventType.SESSION_SUMMARY, tail.get(1).getType());
+		assertEquals(EventType.SESSION_END, tail.get(2).getType());
 		assertEquals(new SessionAfk(leftAt, logoutAt), tail.get(0).getPayload());
 		assertSameSession();
 
@@ -291,16 +293,191 @@ public class SessionTrackerTest
 	}
 
 	@Test
-	public void pluginStopSendsAnOpenAfkPeriodButNoSessionEnd()
+	public void pluginStopSendsSummaryAndPluginStoppedEnd()
+	{
+		login();
+		play(Duration.ofSeconds(30));
+		Instant leftAt = clock.instant();
+		game.idleFrom(leftAt);
+		play(Duration.ofMinutes(6));
+		tracker.stop();
+		Instant stoppedAt = clock.instant();
+		assertEquals(types(EventType.SESSION_START, EventType.SESSION_AFK, EventType.SESSION_SUMMARY,
+			EventType.SESSION_END), types());
+		assertEquals(new SessionEnd(SessionEnd.Reason.PLUGIN_STOPPED), last().getPayload());
+		assertEquals(stoppedAt, last().getOccurredAt());
+		SessionSummary summary = summary();
+		assertFalse(summary.isRecovered());
+		assertEquals(Duration.between(leftAt, stoppedAt).getSeconds(), summary.getAfkSeconds());
+		assertSumsToLength(summary);
+		assertSameSession();
+		assertEquals(SessionTracker.State.LOGGED_OUT, tracker.state());
+
+		tick();
+		assertEquals("Nothing after the stop", 4, events.size());
+	}
+
+	@Test
+	public void sendingOffEndsTheSessionWithPluginStopped()
+	{
+		login();
+		play(Duration.ofMinutes(2));
+		tracker.setEnabled(false);
+		assertEquals(new SessionEnd(SessionEnd.Reason.PLUGIN_STOPPED), last().getPayload());
+		assertSummaryRightBeforeEnd();
+	}
+
+	@Test
+	public void stopWithoutASessionSendsNothing()
+	{
+		tracker.stop();
+		tracker.onGameState(GameState.LOGGED_IN);
+		tracker.stop();
+		assertTrue(events.isEmpty());
+	}
+
+	@Test
+	public void summaryTotalsAddUpToTheSessionLength()
+	{
+		login();
+		Instant start = events.get(0).getOccurredAt();
+		play(Duration.ofMinutes(3));
+		game.idleFrom(clock.instant());
+		play(Duration.ofMinutes(8));
+		game.idleFrom(null);
+		play(Duration.ofMinutes(4));
+		game.idleFrom(clock.instant());
+		play(Duration.ofMinutes(6).plusMillis(700));
+		tracker.onGameState(GameState.LOGIN_SCREEN);
+		Instant end = clock.instant();
+
+		List<Event> afk = ofType(EventType.SESSION_AFK);
+		assertEquals(2, afk.size());
+		Duration afkTotal = Duration.ZERO;
+		for (Event period : afk)
+		{
+			SessionAfk payload = (SessionAfk) period.getPayload();
+			afkTotal = afkTotal.plus(Duration.between(payload.getStartedAt(), payload.getEndedAt()));
+		}
+		SessionSummary summary = summary();
+		assertEquals(start, summary.getStartedAt());
+		assertEquals(end, summary.getEndedAt());
+		assertEquals("AFK is the sum of the periods", (afkTotal.toMillis() + 500) / 1000, summary.getAfkSeconds());
+		assertSumsToLength(summary);
+		assertTrue(summary.getActiveSeconds() > 0);
+		assertSummaryRightBeforeEnd();
+		assertSameSession();
+	}
+
+	@Test
+	public void shortSessionHasAZeroSummary()
+	{
+		login();
+		tracker.onGameState(GameState.LOGIN_SCREEN);
+		SessionSummary summary = summary();
+		assertEquals(0, summary.getActiveSeconds());
+		assertEquals(0, summary.getAfkSeconds());
+	}
+
+	@Test
+	public void checkpointAtStartThenEveryMinute()
+	{
+		login();
+		Instant start = events.get(0).getOccurredAt();
+		assertEquals("Saved at the start", 1, checkpoints.saved.size());
+		SessionCheckpoint first = checkpoints.saved.get(0);
+		assertEquals(events.get(0).getSessionId(), first.getSessionId());
+		assertEquals(ACCOUNT, first.getAccountHash());
+		assertEquals(start, first.getStartedAt());
+		assertEquals(start, first.getLastSeenAt());
+
+		play(Duration.ofMinutes(3).plusSeconds(1));
+		assertEquals(4, checkpoints.saved.size());
+		for (int i = 1; i < 4; i++)
+		{
+			long sinceStart = Duration.between(start, checkpoints.saved.get(i).getLastSeenAt()).toMillis();
+			assertTrue(sinceStart >= i * 60_000L && sinceStart < i * 60_000L + TICK.toMillis());
+		}
+		assertTrue("Checkpoints are never sent", ofType(EventType.SESSION_SUMMARY).isEmpty());
+	}
+
+	@Test
+	public void checkpointCountsAnOpenAfkPeriod()
+	{
+		login();
+		play(Duration.ofSeconds(30));
+		Instant leftAt = clock.instant();
+		game.idleFrom(leftAt);
+		play(Duration.ofMinutes(8));
+		SessionCheckpoint latest = checkpoints.latest();
+		long afk = Duration.between(leftAt, latest.getLastSeenAt()).toMillis();
+		assertEquals((afk + 500) / 1000, latest.getAfkSeconds());
+		assertEquals(Duration.between(latest.getStartedAt(), latest.getLastSeenAt()).toMillis() / 1000.0,
+			latest.getActiveSeconds() + latest.getAfkSeconds(), 0.5);
+		assertTrue("Not sent until the period ends", ofType(EventType.SESSION_AFK).isEmpty());
+	}
+
+	@Test
+	public void everyCleanEndClearsTheCheckpoint()
+	{
+		login();
+		String first = events.get(0).getSessionId();
+		tracker.onGameState(GameState.HOPPING);
+		tracker.onGameState(GameState.LOGGED_IN);
+		tick();
+		String second = last().getSessionId();
+		tracker.onGameState(GameState.LOGIN_SCREEN);
+		login();
+		String third = last().getSessionId();
+		tracker.onClientShutdown();
+		tracker.onGameState(GameState.LOGGED_IN);
+		login();
+		String fourth = last().getSessionId();
+		tracker.stop();
+		assertEquals(Arrays.asList(first, second, third, fourth), checkpoints.cleared);
+	}
+
+	@Test
+	public void noCheckpointWithoutASession()
+	{
+		tracker.setEnabled(false);
+		tracker.onGameState(GameState.LOGGED_IN);
+		play(Duration.ofMinutes(3));
+		tracker.onGameState(GameState.LOGIN_SCREEN);
+		assertTrue(checkpoints.saved.isEmpty());
+		assertTrue(checkpoints.cleared.isEmpty());
+	}
+
+	@Test
+	public void crashCheckpointGivesARecoveredSummaryAndACrashedEnd()
 	{
 		login();
 		game.idleFrom(clock.instant());
-		play(Duration.ofMinutes(6));
-		tracker.stop();
-		assertEquals(EventType.SESSION_AFK, last().getType());
-		assertTrue(ofType(EventType.SESSION_END).isEmpty());
-		tick();
-		assertEquals(EventType.SESSION_AFK, last().getType());
+		play(Duration.ofMinutes(9).plusSeconds(10));
+		// The client dies here: no end, the checkpoint stays.
+		SessionCheckpoint checkpoint = checkpoints.latest();
+		String sessionId = events.get(0).getSessionId();
+
+		List<Event> recovered = SessionTracker.recoveredEvents(ids, checkpoint);
+		events.addAll(recovered);
+		assertEquals(2, recovered.size());
+		Event summaryEvent = recovered.get(0);
+		Event end = recovered.get(1);
+		assertEquals(EventType.SESSION_SUMMARY, summaryEvent.getType());
+		assertEquals(new SessionEnd(SessionEnd.Reason.CRASHED), end.getPayload());
+		for (Event event : recovered)
+		{
+			assertEquals(sessionId, event.getSessionId());
+			assertEquals(ACCOUNT, event.getAccountHash());
+			assertEquals(checkpoint.getLastSeenAt(), event.getOccurredAt());
+		}
+		SessionSummary summary = (SessionSummary) summaryEvent.getPayload();
+		assertTrue(summary.isRecovered());
+		assertEquals(checkpoint.getStartedAt(), summary.getStartedAt());
+		assertEquals(checkpoint.getLastSeenAt(), summary.getEndedAt());
+		assertEquals(checkpoint.getAfkSeconds(), summary.getAfkSeconds());
+		assertTrue(summary.getAfkSeconds() > 0);
+		assertSumsToLength(summary);
 	}
 
 	@Test
@@ -325,7 +502,8 @@ public class SessionTrackerTest
 
 		tracker.setEnabled(false);
 		play(Duration.ofMinutes(2));
-		assertEquals("Off stops the session", 1, events.size());
+		assertEquals("Off stops the session", types(EventType.SESSION_START, EventType.SESSION_SUMMARY,
+			EventType.SESSION_END), types());
 	}
 
 	@Test
@@ -424,9 +602,9 @@ public class SessionTrackerTest
 		tracker.onStat("ATTACK", 0, 0);
 		tracker.onGameState(GameState.LOGIN_SCREEN);
 
-		assertEquals(types(EventType.SESSION_START, EventType.XP_SNAPSHOT, EventType.SESSION_HEARTBEAT,
-			EventType.XP_SNAPSHOT, EventType.SESSION_END), types());
-		Event logout = events.get(3);
+		assertEquals(types(EventType.SESSION_START, EventType.XP_SNAPSHOT, EventType.XP_SNAPSHOT,
+			EventType.SESSION_SUMMARY, EventType.SESSION_END), types());
+		Event logout = events.get(2);
 		XpSnapshot payload = (XpSnapshot) logout.getPayload();
 		assertEquals(XpSnapshot.Reason.LOGOUT, payload.getReason());
 		assertEquals(new XpSnapshot.SkillXp(1500, 10), payload.getSkills().get("ATTACK"));
@@ -466,7 +644,8 @@ public class SessionTrackerTest
 		clock.advance(Duration.ofSeconds(40));
 		tracker.onGameState(GameState.LOGIN_SCREEN);
 		assertLogoutThenEnd();
-		assertEquals(lostAt, events.get(events.size() - 2).getOccurredAt());
+		assertEquals(lostAt, events.get(events.size() - 3).getOccurredAt());
+		assertEquals(lostAt, summary().getEndedAt());
 	}
 
 	@Test
@@ -477,8 +656,9 @@ public class SessionTrackerTest
 		game.idleFrom(clock.instant());
 		play(Duration.ofMinutes(6));
 		tracker.onGameState(GameState.LOGIN_SCREEN);
-		List<EventType> tail = types().subList(events.size() - 3, events.size());
-		assertEquals(types(EventType.SESSION_AFK, EventType.XP_SNAPSHOT, EventType.SESSION_END), tail);
+		List<EventType> tail = types().subList(events.size() - 4, events.size());
+		assertEquals(types(EventType.SESSION_AFK, EventType.XP_SNAPSHOT, EventType.SESSION_SUMMARY,
+			EventType.SESSION_END), tail);
 	}
 
 	@Test
@@ -523,6 +703,9 @@ public class SessionTrackerTest
 		play(Duration.ofSeconds(30));
 		tracker.stop();
 		assertEquals(1, ofType(EventType.XP_SNAPSHOT).size());
+		assertEquals(XpSnapshot.Reason.LOGIN, ((XpSnapshot) ofType(EventType.XP_SNAPSHOT).get(0).getPayload())
+			.getReason());
+		assertSummaryRightBeforeEnd();
 	}
 
 	@Test
@@ -549,11 +732,62 @@ public class SessionTrackerTest
 
 	private void assertLogoutThenEnd()
 	{
-		Event snapshot = events.get(events.size() - 2);
+		Event snapshot = events.get(events.size() - 3);
 		assertEquals(EventType.XP_SNAPSHOT, snapshot.getType());
 		assertEquals(XpSnapshot.Reason.LOGOUT, ((XpSnapshot) snapshot.getPayload()).getReason());
-		assertEquals(EventType.SESSION_END, last().getType());
+		assertSummaryRightBeforeEnd();
 		assertEquals(snapshot.getSessionId(), last().getSessionId());
+	}
+
+	/** The last two events are this session's summary and end, at the same time. */
+	private void assertSummaryRightBeforeEnd()
+	{
+		Event end = last();
+		Event summary = events.get(events.size() - 2);
+		assertEquals(EventType.SESSION_END, end.getType());
+		assertEquals(EventType.SESSION_SUMMARY, summary.getType());
+		assertEquals(end.getSessionId(), summary.getSessionId());
+		assertEquals(end.getOccurredAt(), summary.getOccurredAt());
+		assertEquals(end.getOccurredAt(), ((SessionSummary) summary.getPayload()).getEndedAt());
+		assertEquals(1, events.stream().filter(e -> e.getType() == EventType.SESSION_SUMMARY
+			&& e.getSessionId().equals(end.getSessionId())).count());
+		assertSumsToLength((SessionSummary) summary.getPayload());
+	}
+
+	private static void assertSumsToLength(SessionSummary summary)
+	{
+		long length = (Duration.between(summary.getStartedAt(), summary.getEndedAt()).toMillis() + 500) / 1000;
+		assertEquals("active + AFK = length", length, summary.getActiveSeconds() + summary.getAfkSeconds());
+	}
+
+	/** The latest session.summary. */
+	private SessionSummary summary()
+	{
+		List<Event> summaries = ofType(EventType.SESSION_SUMMARY);
+		return (SessionSummary) summaries.get(summaries.size() - 1).getPayload();
+	}
+
+	private static final class FakeCheckpoints implements CheckpointSink
+	{
+		final List<SessionCheckpoint> saved = new ArrayList<>();
+		final List<String> cleared = new ArrayList<>();
+
+		@Override
+		public void save(SessionCheckpoint checkpoint)
+		{
+			saved.add(checkpoint);
+		}
+
+		@Override
+		public void clear(String sessionId)
+		{
+			cleared.add(sessionId);
+		}
+
+		SessionCheckpoint latest()
+		{
+			return saved.get(saved.size() - 1);
+		}
 	}
 
 	private static Map<String, XpSnapshot.SkillXp> allSkills(int xp, int level)
@@ -633,6 +867,7 @@ public class SessionTrackerTest
 		@Nullable
 		String name = "Test Main";
 		int world = 420;
+		List<String> worldTypes = Collections.singletonList("MEMBERS");
 		/** The game's stats; null while not loaded (like the client before stats arrive). */
 		@Nullable
 		Map<String, XpSnapshot.SkillXp> skills = allSkills(1000, 10);
@@ -691,10 +926,9 @@ public class SessionTrackerTest
 		}
 
 		@Override
-		public SessionHeartbeat heartbeat(boolean idle)
+		public List<String> worldTypes()
 		{
-			return new SessionHeartbeat(12342, world, Collections.singletonList("MEMBERS"), "GERMANY",
-				"Trade - Members", idle);
+			return worldTypes;
 		}
 
 		@Nullable

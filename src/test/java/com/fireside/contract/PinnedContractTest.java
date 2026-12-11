@@ -41,8 +41,8 @@ public class PinnedContractTest
 			SemVer.parse(Contract.REQUIRED_VERSION).compareTo(pinned) <= 0);
 		assertTrue("ICONS_VERSION is newer than the pinned contract",
 			SemVer.parse(Contract.ICONS_VERSION).compareTo(pinned) <= 0);
-		// Icons must never be a reason to hold events: an older server still gets them.
-		assertTrue(SemVer.parse(Contract.REQUIRED_VERSION).compareTo(SemVer.parse(Contract.ICONS_VERSION)) <= 0);
+		assertTrue("NAMED_ICONS_VERSION is newer than the pinned contract",
+			SemVer.parse(Contract.NAMED_ICONS_VERSION).compareTo(pinned) <= 0);
 	}
 
 	@Test

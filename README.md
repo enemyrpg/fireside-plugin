@@ -140,8 +140,8 @@ request, the server can see your IP address.
 
 - **Account:** RuneLite's account hash (to tell your accounts apart), display
   name, account type (e.g. ironman), world and the plugin version.
-- **Sessions:** login, logout and world hops, a heartbeat every minute with
-  region, world type and whether you are idle, and AFK periods.
+- **Sessions:** login, logout and world hops (with world and world types),
+  AFK periods, and a summary of active and AFK time per session.
 - **The data you turned on** under [Data](#data), and icons from your own
   client.
 
@@ -176,10 +176,12 @@ the plugin needs, events stay queued until the server is updated.
 
 | Plugin | Contract built and tested against | Fireside server |
 | ------ | --------------------------------- | --------------- |
+| 0.2.0  | 1.44.0                            | 0.4.0 or newer  |
 | 0.1.0  | 1.41.0                            | 0.1.0 or newer  |
 
-Servers with contract 1.17.0 or newer still receive data, but features that
-need a newer contract are skipped until the server is updated.
+From 0.2.0 the plugin needs a server with contract 1.44.0 or newer. With an
+older server, events stay queued (nothing is sent or lost) until the server
+is updated.
 
 ## Disclaimer
 Created using intellectual property belonging to Jagex Limited under the terms
