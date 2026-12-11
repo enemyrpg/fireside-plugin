@@ -23,6 +23,10 @@ public interface FiresideConfig extends Config
 	String BANK_HASH_KEY = "bankContentHash";
 	/** Per RS profile (account), not shown in the panel: hash of the last queued potion storage snapshot. */
 	String POTION_STORAGE_HASH_KEY = "potionStorageContentHash";
+	/** Per RS profile (account), not shown in the panel: when the last bank snapshot was queued (epoch ms). */
+	String BANK_QUEUED_AT_KEY = "bankQueuedAt";
+	/** Per RS profile (account), not shown in the panel: when the last potion storage snapshot was queued (epoch ms). */
+	String POTION_STORAGE_QUEUED_AT_KEY = "potionStorageQueuedAt";
 	String SEND_QUESTS_KEY = "sendQuests";
 	String SEND_PETS_KEY = "sendPets";
 	/** Per RS profile (account), not shown in the panel: hash of the last queued quests snapshot. */
@@ -133,7 +137,7 @@ public interface FiresideConfig extends Config
 	@ConfigItem(
 		keyName = SEND_BANK_KEY,
 		name = "Bank",
-		description = "Send bank, potion storage, inventory and equipment when the bank closes and something changed",
+		description = "Send bank, potion storage, inventory and equipment at logout and at most hourly on world hop, if something changed",
 		position = 4,
 		section = dataSection
 	)

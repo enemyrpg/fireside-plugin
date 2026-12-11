@@ -85,7 +85,7 @@ normal worlds (not Leagues, Deadman or beta worlds).
 | **Loot**               | on        | Loot from RuneLite's Loot Tracker                                                                  |
 | **Kill counts**        | on        | Boss and raid kill counts, kill times and personal bests, and raid PBs                             |
 | **Raid purples**       | on        | Raid unique drops for you and your team, as "you" or "a teammate", never a name                    |
-| **Bank**               | on        | Bank, potion storage, inventory and equipment when you close the bank and something changed        |
+| **Bank**               | on        | Bank, potion storage, inventory and equipment at logout and at most hourly on world hop            |
 | **Quests and diaries** | on        | Quest states, quest points and completed achievement diary tiers, after login and when they change |
 | **Pets**               | on        | Pet drops: which pet message the game showed, and a guess at the pet and where it came from        |
 | **Upload item icons**  | on        | Icons from your own client, so the dashboard can show them                                         |
@@ -100,9 +100,11 @@ never opens the table for you. It also covers the kill count attached to
 loot and raid purples.
 
 **Bank** sends your bank as the game has it: tabs, order, placeholders and
-bank fillers. A full bank is about 160 KB, so at most one snapshot per
-account is sent every 15 minutes; a change inside that time is sent when the
-15 minutes are up, or when you log out, hop or close the client. The plugin
+bank fillers. It is read when you close the bank, but only the latest read
+is kept and sent: when you log out, close the client or stop the plugin, and
+on a world hop at most once an hour per account (remembered across
+restarts). A bank that has not changed since the last one sent is not sent
+again. Inventory and equipment are those at the same bank close. The plugin
 only reads the game's item containers and bank tab settings, never the bank
 layout of other plugins such as Bank Tags. If the bank looks different from
 what the plugin expects, nothing is sent and the side panel says so.
