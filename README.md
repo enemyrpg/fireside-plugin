@@ -11,14 +11,12 @@ up a server and turn on **Send data**.
 
 1. [What you get](#what-you-get)
 2. [You need a server](#you-need-a-server)
-3. [Installation](#installation)
-4. [Getting started](#getting-started)
-5. [What is sent, and when](#what-is-sent-and-when)
-6. [Settings](#settings)
-7. [Queue and offline play](#queue-and-offline-play)
-8. [Compatibility](#compatibility)
-9. [Disclaimer](#disclaimer)
-10. [License](#license)
+3. [Getting started](#getting-started)
+4. [What is sent, and when](#what-is-sent-and-when)
+5. [Settings](#settings)
+6. [Queue and offline play](#queue-and-offline-play)
+7. [Disclaimer](#disclaimer)
+8. [License](#license)
 
 ## What you get
 - **Where your time goes:** screen time and AFK time per day and week, and
@@ -33,24 +31,24 @@ up a server and turn on **Send data**.
 
 Your data stays on your own server.
 
+<img src="docs/images/home-mobile.png" alt="Home: time played this week, XP, loot and kills, the latest events and net worth" width="250"> <img src="docs/images/loot-kc-mobile.png" alt="Loot and KC: loot value for the last 7 days, loot by source and kill count per boss" width="250"> <img src="docs/images/bank-mobile.png" alt="Bank: net worth, cash and carried value, and the bank tabs as in the game" width="250">
+
 ## You need a server
 The plugin sends to a [Fireside server](https://github.com/enemyrpg/fireside),
 run by you or someone you trust, and it needs `https` unless the server runs
-on the same computer as RuneLite.
-
-## Installation
-In RuneLite, click the wrench icon, open **Plugin Hub**, search for
-"Fireside" and install it.
+on the same computer as RuneLite. Plugin 0.2.0 needs Fireside server 0.4.0 or
+newer (contract 1.44.0).
 
 ## Getting started
-1. In your Fireside dashboard, create an API key under **Settings → API
+1. Install Fireside from RuneLite's **Plugin Hub**.
+2. In your Fireside dashboard, create an API key under **Settings → API
    keys**. On a server run by someone else, the admin may create it for you.
-2. In the plugin settings, set **Server URL** to the server's address, such
+3. In the plugin settings, set **Server URL** to the server's address, such
    as `https://dashboard.example.com` (without `/api/v1`). For a server on
    your own PC, `http://127.0.0.1:3100` also works.
-3. Paste the **API key**.
-4. Turn on **Send data**.
-5. Open the Fireside side panel and press **Test connection**. It shows
+4. Paste the **API key**.
+5. Turn on **Send data**.
+6. Open the Fireside side panel and press **Test connection**. It shows
    **Connected** when everything works. Otherwise it says what is wrong:
    invalid API key, wrong server URL, **https required** (plain `http` to
    another computer, nothing is sent), server too old, or that it can't reach
@@ -191,17 +189,6 @@ Sending stops if the server rejects the API key or answers 404 (usually a
 wrong server URL). The panel says why. Fix the setting, or press **Test
 connection** once it works, and sending resumes. If the server is older than
 the plugin needs, events stay queued until the server is updated.
-
-## Compatibility
-
-| Plugin | Contract built and tested against | Fireside server |
-| ------ | --------------------------------- | --------------- |
-| 0.2.0  | 1.44.0                            | 0.4.0 or newer  |
-| 0.1.0  | 1.41.0                            | 0.1.0 or newer  |
-
-From 0.2.0 the plugin needs a server with contract 1.44.0 or newer. With an
-older server, events stay queued (nothing is sent or lost) until the server
-is updated.
 
 ## Disclaimer
 Created using intellectual property belonging to Jagex Limited under the terms
