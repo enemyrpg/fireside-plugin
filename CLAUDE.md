@@ -65,6 +65,10 @@ contract package (JSON Schema + fixtures) lives in
   directory (`RUNELITE_DIR/plugin-data/<internal name>/`, from
   `Plugin.getPluginDirectory()` and RuneLite's `Filepath`; queue folder name
   from `Branding`), never under `user.home`.
+- Each running client has its own queue (`queue/clients/<token>/`), kept
+  alive by an OS file lock on `<token>.lock`. A queue whose lock is free is
+  claimed by renaming it and merged by event ID into the claiming client's
+  queue. A client never sends or rewrites another live client's queue.
 - If the server's contract version (from `verify`) is older than the plugin
   requires, keep the queue and do not send. Never move such events to the
   error log.

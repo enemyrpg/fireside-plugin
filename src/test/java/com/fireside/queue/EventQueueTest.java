@@ -27,6 +27,7 @@ import java.util.Locale;
 import java.util.stream.Collectors;
 import net.runelite.client.util.Filepath;
 import net.runelite.http.api.RuneLiteAPI;
+import org.junit.After;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -42,6 +43,14 @@ public class EventQueueTest
 	private final Clock clock = Clock.fixed(NOW, ZoneOffset.UTC);
 	private final EventJson json = new EventJson(gson);
 	private final UuidV7Generator ids = new UuidV7Generator();
+	private final List<EventQueue> opened = new ArrayList<>();
+
+	@After
+	public void closeQueues()
+	{
+		// Releases the locks, so other tests in this JVM never see them as live clients.
+		opened.forEach(EventQueue::close);
+	}
 
 	private Path dir()
 	{
@@ -52,8 +61,27 @@ public class EventQueueTest
 	{
 		// Test only: production code gets its folder from Plugin.getPluginDirectory().
 		EventQueue queue = new EventQueue(Filepath.Unchecked.getRooted(dir()), gson, clock);
+		opened.add(queue);
 		queue.open();
 		return queue;
+	}
+
+	/** A restart: closes the queue (its events stay on disk) and opens a new one, which adopts them. */
+	private EventQueue reopen(EventQueue queue) throws IOException
+	{
+		queue.close();
+		return openQueue();
+	}
+
+	private static Path pendingPath(EventQueue queue)
+	{
+		return Filepath.Unchecked.getPath(queue.pendingFile());
+	}
+
+	private static List<String> pendingLines(EventQueue queue) throws IOException
+	{
+		Path file = pendingPath(queue);
+		return Files.exists(file) ? Files.readAllLines(file, StandardCharsets.UTF_8) : Collections.emptyList();
 	}
 
 	private List<String> lines(int count)
@@ -93,7 +121,7 @@ public class EventQueueTest
 		first.remove(Collections.singletonList(EventQueue.eventIdOf(lines.get(1))), Collections.emptyList());
 		assertEquals(6, first.size());
 
-		EventQueue second = openQueue();
+		EventQueue second = reopen(first);
 		assertEquals(6, second.size());
 		List<String> expected = new ArrayList<>(idsOfLines(lines));
 		expected.remove(1);
@@ -164,10 +192,10 @@ public class EventQueueTest
 		queue.append(lines.subList(0, 2));
 		// A crash in the middle of an append: half a line, no newline.
 		String torn = lines.get(2).substring(0, 40);
-		Files.write(dir().resolve(EventQueue.PENDING_FILE), torn.getBytes(StandardCharsets.UTF_8),
+		Files.write(pendingPath(queue), torn.getBytes(StandardCharsets.UTF_8),
 			java.nio.file.StandardOpenOption.APPEND);
 
-		EventQueue reopened = openQueue();
+		EventQueue reopened = reopen(queue);
 		assertEquals(2, reopened.size());
 		assertEquals(1, reopened.rejectedCount());
 		JsonObject entry = new JsonParser().parse(fileLines(EventQueue.REJECTED_FILE).get(0)).getAsJsonObject();
@@ -177,8 +205,9 @@ public class EventQueueTest
 		// New events are not glued to the broken line.
 		List<String> more = lines(1);
 		reopened.append(more);
-		assertEquals(3, openQueue().size());
-		assertEquals(Arrays.asList(lines.get(0), lines.get(1), more.get(0)), fileLines(EventQueue.PENDING_FILE));
+		EventQueue third = reopen(reopened);
+		assertEquals(3, third.size());
+		assertEquals(Arrays.asList(lines.get(0), lines.get(1), more.get(0)), pendingLines(third));
 	}
 
 	@Test
@@ -188,11 +217,13 @@ public class EventQueueTest
 		EventQueue queue = openQueue();
 		queue.append(lines);
 		// A crash while writing the temp file: the real file is still complete.
-		Files.write(dir().resolve(EventQueue.TEMP_FILE), "{\"eventId\":\"half".getBytes(StandardCharsets.UTF_8));
+		Path temp = pendingPath(queue).resolveSibling(EventQueue.TEMP_FILE);
+		Files.write(temp, "{\"eventId\":\"half".getBytes(StandardCharsets.UTF_8));
 
-		EventQueue reopened = openQueue();
+		EventQueue reopened = reopen(queue);
 		assertEquals(2, reopened.size());
-		assertFalse(Files.exists(dir().resolve(EventQueue.TEMP_FILE)));
+		assertFalse(Files.exists(temp));
+		assertFalse(Files.exists(pendingPath(reopened).resolveSibling(EventQueue.TEMP_FILE)));
 		assertEquals(0, reopened.rejectedCount());
 	}
 

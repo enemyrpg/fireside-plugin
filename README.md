@@ -162,7 +162,11 @@ plugin retries with increasing waits (up to 5 minutes).
 The queue lives in RuneLite's own folder, in the plugin's data folder
 (`.runelite/plugin-data/fireside/queue/`). The side panel shows the full
 path.
-- `pending.jsonl`: events waiting to be sent, one per line.
+- `clients/<id>/pending.jsonl`: events waiting to be sent, one per line.
+  Every running RuneLite client has its own queue and sends only its own
+  events, so two accounts can play at the same time. If a client closes
+  with events still queued, or crashes, the next client that syncs sends
+  them, once.
 - `rejected.jsonl`: events the server rejected, each with the server's error
   message and the time. They are not sent again and never deleted
   automatically. The panel shows how many there are.
